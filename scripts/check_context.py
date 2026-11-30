@@ -1,6 +1,7 @@
 r"""Is a context model (context_model.py) using its neighbours? Reads a run; writes a new folder only.
 
-  python scripts/check_context.py RUN_DIR [--checkpoint last|best|<epoch>] [--sample] [--device cuda] [--output-dir DIR]
+  python scripts/check_context.py RUN_DIR [--checkpoint last|best|<epoch>] [--sample] [--baseline BEST_PT]
+                                  [--device cuda] [--output-dir DIR]
 
 On the run's validation windows (rebuilt from its config, with their real neighbours) and the checkpoint's EMA
 weights, three versions of the same model on the same noise: real neighbours, t+1 masked, both masked (the base
@@ -9,9 +10,13 @@ model's path):
                     (0: the context is not used), by diffusion step;
   denoising         epsilon MSE and x0 MSE by diffusion step; x0 = (x_t - sqrt(1 - abar) eps) / sqrt(abar), the
                     error that matters at high noise, where epsilon is easy and the heart rate is not;
-  --sample          the whole reverse process with real vs both-masked neighbours (the training's validation
-                    noise): IBI W1, mean IBI bias, beats per window (ppg_training.validation_metrics).
-Writes context_check.json (also printed). GPU recommended for --sample (2 x the validation of one epoch).
+  --sample          the whole reverse process, all on the training's validation noise, for: the real neighbours,
+                    t-1 only (t+1 masked, as in a left-to-right night), both masked (the same model alone), and
+                    the base model the run started from (--baseline, default the run's context.init_checkpoint).
+                    Each: IBI W1, mean IBI bias, beats per window (ppg_training.validation_metrics) and, per stage,
+                    W1, heart rate and the median SDNN and RMSSD of a window's beats (as validation_by_stage.py).
+                    The windows go to sampled_windows.npz (real, stages, owners, window rows, gen_<variant>).
+Writes context_check.json (also printed). GPU recommended for --sample (4 x the validation of one epoch).
 """
 from __future__ import annotations
 
@@ -32,6 +37,7 @@ if __name__ == "__main__":
 import numpy as np
 
 import ppg_training as pt
+from scripts import validation_by_stage as vbs
 
 DEFAULT_OUTPUT = Path("/home/yxtao/links/scratch/dataset-generation-ppg50/context_check")
 STEP_FRACTIONS = (0.1, 0.25, 0.4, 0.5, 0.6)
@@ -41,7 +47,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("run", type=Path, help="run folder of a context model")
     parser.add_argument("--checkpoint", default="last", help="last, best or an epoch number (checkpoints/)")
-    parser.add_argument("--sample", action="store_true", help="also run the whole reverse process twice")
+    parser.add_argument("--sample", action="store_true", help="also run the whole reverse process (4 variants)")
+    parser.add_argument("--baseline", type=Path, default=None,
+                        help="base checkpoint for --sample (default: the run's context.init_checkpoint, if set)")
     parser.add_argument("--device", default=None, help="cuda (default when available) or cpu")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--output-dir", type=Path, default=None,
@@ -123,6 +131,52 @@ def denoising(model, arrays, context, schedule, device, batch_size, steps, seed)
     return out
 
 
+SAMPLE_VARIANTS = (("real", (True, True)), ("previous_only", (True, False)), ("both_masked", (False, False)))
+SUMMARY_KEYS = ("ibi_w1_ms", "ibi_mean_bias_ms", "beats_per_window_gen", "beats_per_window_real",
+                "valid_fraction_gen", "std_gen")
+
+
+def load_baseline(path, weights, device):
+    """The base generator the comparison needs: same channels and the same training participants."""
+    import ppg_generation as pg
+
+    base, base_weights = pg.load_generator(path, device)
+    if list(base_weights["channels"]) != list(weights["channels"]):
+        raise SystemExit(f"{path}: other channels than the context model")
+    if (base_weights.get("scaler") or {}).get("subjects") != weights["scaler"]["subjects"]:
+        raise SystemExit(f"{path}: trained on other participants than the context model")
+    return base
+
+
+def sample_variants(trainer, model, baseline, arrays, owners, context, schedule, config):
+    """Generated windows, scores and per-stage HRV of every variant, all on the validation noise."""
+    windows = trainer.validation_windows
+    stages = np.array([int(trainer.cohort.records[sid]["stages"][row]) for sid, row in windows])
+    real = arrays[:, :, 0]
+    generated = {}
+    for name, keep in SAMPLE_VARIANTS:
+        generated[name] = trainer.generate(model, arrays, schedule, (context[0], context[1] & np.array(keep)))
+    if baseline is not None:
+        generated["baseline"] = trainer.generate(baseline, arrays, schedule)
+    ibi_real, _ = pt.derived_ibi(real, config)
+    hrv_real = vbs.window_hrv(ibi_real)
+    scores, tables, real_by_stage = {}, [], {}
+    for name, gen in generated.items():
+        summary, _ = pt.validation_metrics(gen, real, owners, config)
+        ibi_gen, _ = pt.derived_ibi(gen, config)
+        rows = vbs.stage_rows(name, None, stages, owners, ibi_gen, ibi_real, vbs.window_hrv(ibi_gen), hrv_real)
+        tables.append(vbs.table(rows, name))
+        by_stage = {r["stage"]: {k: r.get(k) for k in ("windows", "w1_ms", "hr_gen", "sdnn_gen", "rmssd_gen")}
+                    for r in rows}
+        real_by_stage = {r["stage"]: {k: r.get(k) for k in ("windows", "hr_real", "sdnn_real", "rmssd_real")}
+                         for r in rows}
+        scores[name] = dict({k: summary[k] for k in SUMMARY_KEYS}, by_stage=by_stage)
+    arrays_out = dict(real=real.astype(np.float32), stages=stages, owners=np.array(owners),
+                      window_rows=np.array([row for _, row in windows]),
+                      **{f"gen_{name}": gen.astype(np.float32) for name, gen in generated.items()})
+    return scores, real_by_stage, tables, arrays_out
+
+
 def main(argv=None):
     import torch
 
@@ -142,15 +196,13 @@ def main(argv=None):
                   with_previous=float(context[1][:, 0].mean()), with_next=float(context[1][:, 1].mean()),
                   denoising=denoising(model, arrays, context, schedule, device, config["validation"]["batch_size"],
                                       steps, args.seed))
+    tables, sampled_arrays = [], None
     if args.sample:
-        real = arrays[:, :, 0]
-        sampled = {}
-        for name, available in (("real", context[1]), ("both_masked", np.zeros_like(context[1]))):
-            generated = trainer.generate(model, arrays, schedule, (context[0], available))
-            summary, _ = pt.validation_metrics(generated, real, owners, config)
-            sampled[name] = {k: summary[k] for k in ("ibi_w1_ms", "ibi_mean_bias_ms", "beats_per_window_gen",
-                                                     "beats_per_window_real", "valid_fraction_gen", "std_gen")}
-        result["sampling"] = sampled
+        baseline_path = args.baseline or config["context"].get("init_checkpoint")
+        baseline = load_baseline(Path(baseline_path), weights, device) if baseline_path else None
+        result["baseline"] = str(baseline_path) if baseline_path else None
+        result["sampling"], result["sampling_real_by_stage"], tables, sampled_arrays = sample_variants(
+            trainer, model, baseline, arrays, owners, context, schedule, config)
     if args.output_dir is None:
         output = DEFAULT_OUTPUT / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     else:
@@ -159,6 +211,10 @@ def main(argv=None):
     text = json.dumps(result, indent=1, default=float)
     (output / "context_check.json").write_text(text, encoding="utf-8")
     print(text)
+    if sampled_arrays is not None:
+        np.savez_compressed(output / "sampled_windows.npz", **sampled_arrays)
+        (output / "sampling_by_stage.txt").write_text("\n\n".join(tables) + "\n", encoding="utf-8")
+        print("\n\n".join(tables))
     print(json.dumps(dict(written=str(output / "context_check.json"))))
     return result
 

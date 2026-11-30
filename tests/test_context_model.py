@@ -219,7 +219,11 @@ class ContextModelTests(unittest.TestCase):
         for row in checked["denoising"].values():
             self.assertEqual(len(row["attention_share"]), 1)
             self.assertTrue(all(np.isfinite(row[v]["x0_mse"]) for v in ("real", "next_masked", "both_masked")))
-        self.assertEqual(set(checked["sampling"]), {"real", "both_masked"})
+        self.assertEqual(set(checked["sampling"]), {"real", "previous_only", "both_masked"})   # no init checkpoint
+        self.assertIn("rmssd_gen", checked["sampling"]["real"]["by_stage"]["all"])
+        saved = np.load(self.folder / "context_check" / "sampled_windows.npz")
+        self.assertEqual(saved["gen_real"].shape, saved["real"].shape)
+        self.assertEqual(len(saved["stages"]), checked["validation_windows"])
 
         # warm start from a base run of the same participants
         base_path, base_out = self.folder / "base.json", self.folder / "base_run"
@@ -232,6 +236,13 @@ class ContextModelTests(unittest.TestCase):
                             "--device", "cpu", "--allow-cpu"])
         summary = json.loads((self.folder / "warm_run" / "run_summary.json").read_text())
         self.assertEqual(summary["initialized_from"]["checkpoint_epoch"], 1)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            warm_check = check_context.main([str(self.folder / "warm_run"), "--device", "cpu", "--sample",
+                                             "--output-dir", str(self.folder / "warm_check")])
+        self.assertEqual(warm_check["baseline"], str(base_out / "best.pt"))       # the run's init checkpoint
+        self.assertEqual(set(warm_check["sampling"]), {"real", "previous_only", "both_masked", "baseline"})
+        np.testing.assert_array_equal(np.load(self.folder / "warm_check" / "sampled_windows.npz")["real"],
+                                      np.load(self.folder / "context_check" / "sampled_windows.npz")["real"])
 
         # a run saved before the context key existed (folds 0-4 now) continues unchanged
         legacy = self.folder / "legacy_run"
