@@ -63,6 +63,9 @@ DEFAULTS = dict(
                diff_step_embed_in=32, diff_step_embed_mid=64, diff_step_embed_out=64),
     diffusion=dict(timesteps=200, beta_0=1e-4, beta_T=0.02, diffusion_schedule="linear_power",
                    terminal_alpha_bar=1e-8),
+    # cross-attention to the windows t-1 and t+1 (context_model.py); off: the independent-window model
+    context=dict(enabled=False, patch_samples=10, encoder_layers=2, heads=4, rope_min_period_s=1.0,
+                 rope_max_period_s=200.0, drop_prev=0.15, drop_next=0.3, init_checkpoint=None),
 )
 
 
@@ -101,7 +104,33 @@ def load_config(path=None, overrides=None):
     v = config["validation"]
     if v["windows_per_subject"] < 1 or v["batch_size"] < 1 or (v["subjects"] is None and v["n_subjects"] < 1):
         raise ValueError("validation needs positive windows_per_subject, batch_size and n_subjects")
+    c = config["context"]
+    if c["enabled"]:
+        dim = 2 * config["model"]["res_channels"]
+        if config["window_epochs"] != 1:
+            raise ValueError("context needs window_epochs = 1 (the neighbours are the epochs before and after)")
+        if not isinstance(c["patch_samples"], int) or c["patch_samples"] < 1 or window_samples(config) % c["patch_samples"]:
+            raise ValueError("context.patch_samples must be a positive divisor of the window length")
+        if not isinstance(c["heads"], int) or c["heads"] < 1 or dim % c["heads"] or (dim // c["heads"]) % 2:
+            raise ValueError("context.heads must divide 2 * res_channels into an even head size")
+        if not isinstance(c["encoder_layers"], int) or c["encoder_layers"] < 0:
+            raise ValueError("context.encoder_layers must be a non-negative integer")
+        if not 0 < c["rope_min_period_s"] < c["rope_max_period_s"]:
+            raise ValueError("context needs 0 < rope_min_period_s < rope_max_period_s")
+        if not (0 <= c["drop_prev"] <= 1 and 0 <= c["drop_next"] <= 1):
+            raise ValueError("context.drop_prev and drop_next are probabilities")
     return config
+
+
+def context_enabled(config):
+    """True for a model that attends to the neighbouring windows; a config without the key has none."""
+    return bool(config.get("context", {}).get("enabled"))
+
+
+def context_channels(config):
+    """Channel indices of a neighbour window: PPG, stage one-hot and event flags (not the participant's)."""
+    return [i for i, name in enumerate(channel_names(config))
+            if name == "PPG" or name.startswith("stage_") or name == APNEA_CHANNEL]
 
 
 def stage_layout(config):
@@ -225,6 +254,28 @@ class PpgCohort:
             array[:, 6 + k] = r["apnea"][first:first + count].reshape(-1)
         return array
 
+    def neighbour_rows(self, sid, row):
+        """(row of epoch t-1 or None, row of t+1 or None): only a usable epoch exactly 30 s away."""
+        r = self.records[sid]
+        usable = r["epoch_ok"] if self.config["epoch_filter"] == "epoch_ok" else np.ones(r["stages"].size, bool)
+        out = []
+        for step in (-1, 1):
+            other = row + step
+            ok = (0 <= other < r["stages"].size and usable[other]
+                  and r["epoch_index"][other] - r["epoch_index"][row] == step)
+            out.append(int(other) if ok else None)
+        return tuple(out)
+
+    def context_arrays(self, sid, row):
+        """(neighbours [2, L, C_context] float32, available [2] bool) of the window at `row`; zeros if missing."""
+        rows = self.neighbour_rows(sid, row)
+        columns = context_channels(self.config)
+        neighbours = np.zeros((2, window_samples(self.config), len(columns)), dtype=np.float32)
+        for side, other in enumerate(rows):
+            if other is not None:
+                neighbours[side] = self.window_array(sid, other)[:, columns]
+        return neighbours, np.array([other is not None for other in rows])
+
 
 def select_validation_subjects(cohort, config):
     """Explicit list, or n_subjects eligible participants spread evenly over AHI (never `never`)."""
@@ -305,11 +356,65 @@ def build_model(config, in_channels):
     from TSImputers.SSSDS4Imputer import SSSDS4Imputer
 
     m = config["model"]
-    model = SSSDS4Imputer(in_channels, m["res_channels"], m["skip_channels"], 1, m["num_res_layers"],
-                          m["diff_step_embed_in"], m["diff_step_embed_mid"], m["diff_step_embed_out"],
-                          window_samples(config), m["s4_dstate"], config["training"]["s4_dropout"], True, True)
+    arguments = (in_channels, m["res_channels"], m["skip_channels"], 1, m["num_res_layers"],
+                 m["diff_step_embed_in"], m["diff_step_embed_mid"], m["diff_step_embed_out"],
+                 window_samples(config), m["s4_dstate"], config["training"]["s4_dropout"], True, True)
+    if context_enabled(config):
+        from context_model import ContextSSSDS4Imputer
+
+        c = config["context"]
+        model = ContextSSSDS4Imputer(*arguments, context_channels=len(context_channels(config)),
+                                     patch_samples=c["patch_samples"], encoder_layers=c["encoder_layers"],
+                                     heads=c["heads"], rope_periods_s=(c["rope_min_period_s"], c["rope_max_period_s"]))
+    else:
+        model = SSSDS4Imputer(*arguments)
     materialize_storage(model)
     return model
+
+
+def load_initial_weights(model, config, channels, scaler):
+    """Start a context model from context.init_checkpoint (a best.pt of the same fold); None if unset.
+
+    The base parameters come from the checkpoint (its EMA weights); the context parameters stay new, and
+    with their zero output projections the model starts as that checkpoint. The checkpoint must have been trained on
+    exactly these training participants (the scaler's list), so a generator of another fold - trained on
+    this fold's test participants - cannot slip in.
+    """
+    path = config["context"].get("init_checkpoint") if context_enabled(config) else None
+    if not path:
+        return None
+    import torch
+    from context_model import CONTEXT_PREFIXES
+
+    weights = torch.load(path, map_location="cpu", weights_only=False)
+    if weights.get("schema") != SCHEMA:
+        raise ValueError(f"{path} is not a {SCHEMA} checkpoint")
+    saved = weights["config"]
+    if list(weights["channels"]) != list(channels):
+        raise ValueError(f"{path} has channels {weights['channels']}, this run {list(channels)}")
+    for key in ("window_epochs", "apnea_condition", "normalization", "model", "diffusion"):
+        if saved.get(key) != config[key]:
+            raise ValueError(f"{path}: '{key}' differs from this run")
+    if saved.get("stage_condition", "light") != config["stage_condition"]:
+        raise ValueError(f"{path}: 'stage_condition' differs from this run")
+    if (weights.get("scaler") or {}).get("subjects") != scaler["subjects"]:
+        raise ValueError(f"{path} was trained on other participants (another fold?)")
+    state = weights["ema"] if weights.get("ema") is not None else weights["model"]
+    result = model.load_state_dict(state, strict=False)
+    wrong = [k for k in result.missing_keys if not k.startswith(CONTEXT_PREFIXES)] + list(result.unexpected_keys)
+    if wrong:
+        raise ValueError(f"{path} does not fit the base model: {wrong[:5]}")
+    return dict(checkpoint=str(path), checkpoint_epoch=weights.get("epoch"),
+                checkpoint_ibi_w1_ms=(weights.get("validation") or {}).get("ibi_w1_ms"),
+                loaded_tensors=len(state), new_tensors=len(result.missing_keys))
+
+
+def drop_context(available, options):
+    """Training: hide each neighbour with probability drop_prev / drop_next (independently per window)."""
+    import torch
+
+    p = torch.tensor([options["drop_prev"], options["drop_next"]], device=available.device)
+    return available.bool() & (torch.rand(available.shape, device=available.device) >= p)
 
 
 def build_diffusion(config, device):
@@ -319,8 +424,11 @@ def build_diffusion(config, device):
     return {k: (v.to(device) if hasattr(v, "to") else v) for k, v in schedule.items()}
 
 
-def diffusion_loss(model, batch, schedule):
-    """Epsilon MSE on the PPG channel; the condition channels stay clean (upstream training step)."""
+def diffusion_loss(model, batch, schedule, *, context=None):
+    """Epsilon MSE on the PPG channel; the condition channels stay clean (upstream training step).
+
+    context: (neighbours [B, 2, L, C'], available [B, 2]) for a context model; the neighbours stay clean.
+    """
     import torch
 
     steps = torch.randint(schedule["T"], size=(batch.shape[0],), device=batch.device)
@@ -328,12 +436,15 @@ def diffusion_loss(model, batch, schedule):
     alpha_bar = schedule["alpha_bars"][steps].reshape(-1, 1, 1)
     noised = batch.clone()
     noised[:, :, :1] = torch.sqrt(alpha_bar) * batch[:, :, :1] + torch.sqrt(1 - alpha_bar) * noise
-    predicted = model(noised, steps.reshape(-1, 1))                    # [B, 1, L]
+    extra = () if context is None else (model.encode_context(*context),)
+    predicted = model(noised, steps.reshape(-1, 1), *extra)            # [B, 1, L]
     return torch.nn.functional.mse_loss(predicted, noise.permute(0, 2, 1))
 
 
-def sample(model, conditions, schedule, *, generator=None):
+def sample(model, conditions, schedule, *, generator=None, context=None):
     """DDPM reverse process for the PPG channel given clean conditions [B, L, C] (channel 0 ignored).
+
+    context: (neighbours, available) as in diffusion_loss, encoded once for all steps.
 
     x_{t-1} = (x_t - beta_t / sqrt(1 - alpha_bar_t) * eps) / sqrt(alpha_t) + sigma_t z, with
     sigma_t = sqrt(beta_t (1 - alpha_bar_{t-1}) / (1 - alpha_bar_t)) (posterior standard deviation)
@@ -345,9 +456,10 @@ def sample(model, conditions, schedule, *, generator=None):
     device = x.device
     x[:, :, 0] = torch.randn(x.shape[:2], generator=generator, device="cpu").to(device)
     with torch.no_grad():
+        extra = () if context is None else (model.encode_context(*context),)
         for step in range(schedule["T"] - 1, -1, -1):
             times = torch.full((x.shape[0], 1), step, device=device, dtype=torch.long)
-            eps = model(x, times)[:, 0, :]
+            eps = model(x, times, *extra)[:, 0, :]
             alpha, alpha_bar, beta = (schedule[k][step, 0] for k in ("alphas", "alpha_bars", "betas"))
             mean = (x[:, :, 0] - beta / torch.sqrt(1 - alpha_bar) * eps) / torch.sqrt(alpha)
             if step > 0:
@@ -440,6 +552,7 @@ def _without_epochs(config):
     config = copy.deepcopy(config)
     config["training"].pop("epochs", None)
     config.setdefault("stage_condition", "light")        # a run saved before the key existed used "light"
+    config.setdefault("context", copy.deepcopy(DEFAULTS["context"]))     # ... and had no context
     return config
 
 
@@ -471,26 +584,37 @@ class Trainer:
         from collections import Counter
 
         counts = Counter(s for s, _ in self.training_windows)
-        return dict(schema=SCHEMA, channels=list(self.channels), window_samples=window_samples(self.config),
+        out = dict(schema=SCHEMA, channels=list(self.channels), window_samples=window_samples(self.config),
                     sample_rate_hz=FS, training_subjects=len(self.training_subjects),
                     training_windows=len(self.training_windows), validation_subjects=self.validation_subjects,
                     validation_windows=len(self.validation_windows), validation_selection=self.validation_selection,
                     validation_included_in_training=not self.config["validation"]["held_out"],
                     skipped_subjects=self.cohort.skipped, scaler=self.cohort.scaler,
                     windows_per_training_subject=dict(sorted(counts.items())))
+        if context_enabled(self.config):
+            rows = [self.cohort.neighbour_rows(*w) for w in self.training_windows]
+            out["context"] = dict(self.config["context"],
+                                  channels=[self.channels[i] for i in context_channels(self.config)],
+                                  training_windows_with_previous=sum(p is not None for p, _ in rows),
+                                  training_windows_with_next=sum(n is not None for _, n in rows))
+        return out
 
     def _dataset(self):
         import torch
         from torch.utils.data import Dataset
 
-        cohort, windows = self.cohort, self.training_windows
+        cohort, windows, with_context = self.cohort, self.training_windows, context_enabled(self.config)
 
         class Windows(Dataset):
             def __len__(self):
                 return len(windows)
 
             def __getitem__(self, index):
-                return torch.from_numpy(cohort.window_array(*windows[index]))
+                window = torch.from_numpy(cohort.window_array(*windows[index]))
+                if not with_context:
+                    return window
+                neighbours, available = cohort.context_arrays(*windows[index])
+                return window, torch.from_numpy(neighbours), torch.from_numpy(available)
 
         return Windows()
 
@@ -498,6 +622,13 @@ class Trainer:
         arrays = np.stack([self.cohort.window_array(*w) for w in self.validation_windows])
         owners = [s for s, _ in self.validation_windows]
         return arrays, owners
+
+    def _validation_context(self):
+        """Real neighbours of the validation windows (none dropped), or None without context."""
+        if not context_enabled(self.config):
+            return None
+        pairs = [self.cohort.context_arrays(*w) for w in self.validation_windows]
+        return np.stack([p[0] for p in pairs]), np.stack([p[1] for p in pairs])
 
     def run(self, *, max_hours=None):
         import torch
@@ -510,11 +641,13 @@ class Trainer:
         torch.manual_seed(t["seed"])
         np.random.seed(t["seed"])
         model = build_model(cfg, len(self.channels)).to(self.device)
+        resuming = self.resume and state_path.is_file()
+        initial = None if resuming else load_initial_weights(model, cfg, self.channels, self.cohort.scaler)
         ema = EMA(model, t["ema_decay"])
         optimizer = torch.optim.Adam(model.parameters(), lr=t["lr"])
         schedule = build_diffusion(cfg, self.device)
         first_epoch, best = 1, dict(epoch=None, ibi_w1_ms=math.inf)
-        if self.resume and state_path.is_file():
+        if resuming:
             # read on the CPU: RNG states must stay CPU ByteTensors; weights and optimizer state are
             # copied to the model's device by load_state_dict
             state = torch.load(state_path, map_location="cpu", weights_only=False)
@@ -532,11 +665,16 @@ class Trainer:
             self.log(json.dumps(dict(event="resumed", from_epoch=state["epoch"])))
         else:
             _save_json(self.output / "config.json", cfg)
-            _save_json(self.output / "run_summary.json", self.summary())
+            summary = self.summary()
+            if initial:
+                summary["initialized_from"] = initial
+                self.log(json.dumps(dict(event="initialized", **initial)))
+            _save_json(self.output / "run_summary.json", summary)
         loader = DataLoader(self._dataset(), batch_size=t["batch_size"], shuffle=True, drop_last=True,
                             num_workers=t["num_workers"], pin_memory=self.device.type == "cuda",
                             persistent_workers=t["num_workers"] > 0)
         validation_arrays, owners = self._validation_arrays()
+        validation_context = self._validation_context()
         metrics_path = self.output / "metrics.csv"
         (self.output / "validation").mkdir(exist_ok=True)
         epoch_seconds = []
@@ -558,8 +696,13 @@ class Trainer:
                     _save_json(self.output / "status.json", status)
                     self.log(json.dumps(dict(event="paused_for_time", **status, resume_with=str(self.output))))
                     return status
-                batch = batch.to(self.device, non_blocking=True)
-                loss = diffusion_loss(model, batch, schedule)
+                context = None
+                if isinstance(batch, (list, tuple)):                 # context model: (window, neighbours, available)
+                    batch, neighbours, available = (b.to(self.device, non_blocking=True) for b in batch)
+                    context = (neighbours, drop_context(available, cfg["context"]))
+                else:
+                    batch = batch.to(self.device, non_blocking=True)
+                loss = diffusion_loss(model, batch, schedule, context=context)
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
@@ -572,7 +715,7 @@ class Trainer:
             train_seconds = time.time() - epoch_start
             evaluation = ema.evaluation_model(model).eval()
             validation_start = time.time()
-            generated = self.generate(evaluation, validation_arrays, schedule)
+            generated = self.generate(evaluation, validation_arrays, schedule, validation_context)
             summary, per_subject = validation_metrics(generated, validation_arrays[:, :, 0], owners, cfg)
             row = dict(epoch=epoch, train_loss=total / max(count, 1), **summary,
                        steps=steps_done, steps_per_full_epoch=len(loader),
@@ -619,7 +762,7 @@ class Trainer:
         _save_json(self.output / "status.json", dict(status="completed", epoch=t["epochs"], best=best))
         return dict(status="completed", epoch=t["epochs"], best=best)
 
-    def generate(self, model, arrays, schedule):
+    def generate(self, model, arrays, schedule, context=None):
         import torch
 
         v = self.config["validation"]
@@ -627,5 +770,7 @@ class Trainer:
         out = []
         for lo in range(0, len(arrays), v["batch_size"]):
             conditions = torch.from_numpy(arrays[lo:lo + v["batch_size"]]).to(self.device)
-            out.append(sample(model, conditions, schedule, generator=generator).cpu().numpy())
+            extra = None if context is None else tuple(
+                torch.from_numpy(c[lo:lo + v["batch_size"]]).to(self.device) for c in context)
+            out.append(sample(model, conditions, schedule, generator=generator, context=extra).cpu().numpy())
         return np.concatenate(out).astype(np.float32)

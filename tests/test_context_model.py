@@ -1,0 +1,255 @@
+"""Cross-attention to the neighbouring windows (context_model.py) on the synthetic cohort, CPU only."""
+from __future__ import annotations
+
+import contextlib
+import csv
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+HAVE_TORCH = importlib.util.find_spec("torch") is not None
+
+CONTEXT = dict(enabled=True, patch_samples=25, encoder_layers=1, heads=4)
+
+
+@unittest.skipUnless(HAVE_TORCH, "torch is needed")
+class ContextModelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from test_ppg_training import tiny_config, write_cohort
+
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.folder = Path(cls.temporary.name)
+        cls.data, cls.metadata = write_cohort(cls.folder)
+        cls.tiny_config = staticmethod(tiny_config)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temporary.cleanup()
+
+    def config(self, **context):
+        return self.tiny_config(self.data, self.metadata, self.folder / "runs", context=dict(CONTEXT, **context))
+
+    def base_config(self):
+        return self.tiny_config(self.data, self.metadata, self.folder / "runs")
+
+    def test_time_axis_is_the_agreed_table(self):
+        import ppg_training as pt
+
+        model = pt.build_model(self.config(), 11)
+        times = {k: v.numpy() for k, v in model.times.items()}
+        np.testing.assert_allclose(times["query"], np.arange(1500) * 0.02)
+        np.testing.assert_allclose(times["previous"], -29.75 + 0.5 * np.arange(60))
+        np.testing.assert_allclose(times["next"], 30.25 + 0.5 * np.arange(60))
+        self.assertEqual((times["query"][-1], times["previous"][-1], times["next"][-1]), (29.98, -0.25, 59.75))
+        fine = pt.build_model(self.config(patch_samples=10), 11).times     # 0.2 s tokens
+        self.assertEqual(fine["previous"].numel(), 150)
+        np.testing.assert_allclose(fine["previous"][[0, -1]].numpy(), [-29.9, -0.1])
+        np.testing.assert_allclose(fine["next"][[0, -1]].numpy(), [30.1, 59.9])
+
+    def test_rope_scores_depend_only_on_the_signed_time_difference(self):
+        import torch
+        from context_model import rope_angles, rope_periods, rotate
+
+        g = torch.Generator().manual_seed(0)
+        q, k = torch.randn(3, 7, 32, generator=g), torch.randn(3, 5, 32, generator=g)
+        tq = torch.rand(7, generator=g, dtype=torch.float64) * 30
+        tk = torch.rand(5, generator=g, dtype=torch.float64) * 90 - 30
+        periods = rope_periods(32, 1.0, 200.0)
+
+        def scores(shift_q, shift_k):
+            rq, rk = rotate(q, *rope_angles(tq + shift_q, periods)), rotate(k, *rope_angles(tk + shift_k, periods))
+            return rq @ rk.transpose(-1, -2)
+
+        base = scores(0.0, 0.0)
+        torch.testing.assert_close(scores(100.0, 100.0), base, atol=1e-4, rtol=1e-4)        # whole axis moved
+        self.assertGreater(float((scores(0.0, 5.0) - base).abs().max()), 1e-2)               # distance changed
+        # the sign of t_q - t_k matters: a key 2 s in the past is not a key 2 s in the future
+        one_q, one_k = torch.randn(1, 1, 32, generator=g), torch.randn(1, 1, 32, generator=g)
+        at = lambda tq_, tk_: float(rotate(one_q, *rope_angles(torch.tensor([tq_], dtype=torch.float64), periods))
+                                    @ rotate(one_k, *rope_angles(torch.tensor([tk_], dtype=torch.float64), periods)).transpose(-1, -2))
+        self.assertNotAlmostEqual(at(10.0, 8.0), at(10.0, 12.0), places=3)
+
+    def test_new_model_equals_the_base_model(self):
+        import torch
+        import ppg_training as pt
+
+        torch.manual_seed(0)
+        base = pt.build_model(self.base_config(), 11).eval()
+        with torch.no_grad():                   # upstream's last layer starts at zero: give it weights
+            for parameter in base.final_conv[2].parameters():
+                parameter.normal_()
+        model = pt.build_model(self.config(), 11).eval()
+        result = model.load_state_dict(base.state_dict(), strict=False)
+        self.assertEqual(result.unexpected_keys, [])
+        self.assertTrue(result.missing_keys and all(k.startswith(("context_prev.", "context_next.", "cross_attention."))
+                                                    for k in result.missing_keys))
+        x, steps = torch.randn(3, 1500, 11), torch.tensor([[0], [5], [3]])
+        neighbours = torch.randn(3, 2, 1500, len(pt.context_channels(self.config())))
+        with torch.no_grad():
+            expected = base(x, steps)
+            both = torch.ones(3, 2, dtype=torch.bool)
+            none = torch.zeros(3, 2, dtype=torch.bool)
+            torch.testing.assert_close(model(x, steps), expected, atol=0, rtol=0)                  # no context
+            torch.testing.assert_close(model(x, steps, model.encode_context(neighbours, both)), expected,
+                                       atol=1e-6, rtol=1e-6)                                     # W_out = 0
+            for attention in model.cross_attention:
+                attention.out.weight.normal_(0, 0.5)
+            with_context = model(x, steps, model.encode_context(neighbours, both))
+            self.assertGreater(float((with_context - expected).abs().max()), 1e-4)
+            torch.testing.assert_close(model(x, steps, model.encode_context(neighbours, none)), expected,
+                                       atol=1e-6, rtol=1e-6)                                         # none there
+            only_prev = model(x, steps, model.encode_context(neighbours, torch.tensor([[True, False]] * 3)))
+            changed = neighbours.clone()
+            changed[:, 1] += 5.0                                                                  # a masked next
+            again = model(x, steps, model.encode_context(changed, torch.tensor([[True, False]] * 3)))
+            torch.testing.assert_close(again, only_prev, atol=1e-6, rtol=1e-6)
+
+    def test_output_projection_learns_from_the_first_step(self):
+        import torch
+        import ppg_training as pt
+
+        config = self.config()
+        model = pt.build_model(config, 11)
+        with torch.no_grad():                   # as after a first update of upstream's zero last layer
+            for parameter in model.final_conv[2].parameters():
+                parameter.normal_()
+        schedule = pt.build_diffusion(config, torch.device("cpu"))
+        neighbours = torch.randn(4, 2, 1500, len(pt.context_channels(config)))
+        loss = pt.diffusion_loss(model, torch.randn(4, 1500, 11), schedule,
+                                 context=(neighbours, torch.ones(4, 2, dtype=torch.bool)))
+        loss.backward()
+        self.assertTrue(all(float(a.out.weight.grad.abs().max()) > 0 for a in model.cross_attention))
+        out = pt.sample(model.eval(), torch.randn(2, 1500, 11), schedule, generator=torch.Generator().manual_seed(1),
+                        context=(neighbours[:2], torch.tensor([[True, False], [False, False]])))
+        self.assertEqual(tuple(out.shape), (2, 1500))
+        dropped = pt.drop_context(torch.ones(1000, 2, dtype=torch.bool), dict(drop_prev=0.0, drop_next=1.0))
+        self.assertTrue(bool(dropped[:, 0].all()) and not bool(dropped[:, 1].any()))
+
+    def test_neighbours_are_only_usable_epochs_30_s_away(self):
+        import ppg_training as pt
+
+        config = self.config()
+        cohort = pt.PpgCohort(config)
+        cohort.fit_scaler(cohort.subjects)
+        # fixture: epoch 5 is not usable, and epoch_index jumps between rows 7 and 8
+        expected = {0: (None, 1), 4: (3, None), 6: (None, 7), 7: (6, None), 8: (None, 9), 13: (12, None)}
+        for row, rows in expected.items():
+            self.assertEqual(cohort.neighbour_rows("S001", row), rows, row)
+        neighbours, available = cohort.context_arrays("S001", 7)
+        columns = pt.context_channels(config)
+        self.assertEqual([pt.channel_names(config)[i] for i in columns],
+                         ["PPG", "stage_W", "stage_Light", "stage_REM", "stage_Deep", "apnea_event"])
+        self.assertEqual(neighbours.shape, (2, 1500, 6))
+        self.assertEqual(available.tolist(), [True, False])
+        np.testing.assert_array_equal(neighbours[0], cohort.window_array("S001", 6)[:, columns])
+        self.assertFalse(neighbours[1].any())
+        everything = pt.PpgCohort(dict(config, epoch_filter="all"))
+        self.assertEqual(everything.neighbour_rows("S001", 4), (3, 5))     # epoch 5 counts without the filter
+
+    def test_init_checkpoint_of_the_same_participants_only(self):
+        import torch
+        import ppg_training as pt
+
+        base_config, config = self.base_config(), self.config()
+        cohort = pt.PpgCohort(config)
+        scaler = cohort.fit_scaler(cohort.subjects)
+        channels = pt.channel_names(config)
+        base = pt.build_model(base_config, len(channels))
+        path = self.folder / "base_best.pt"
+        torch.save(dict(schema=pt.SCHEMA, config=base_config, channels=list(channels), scaler=scaler, epoch=7,
+                        model=base.state_dict(), ema=base.state_dict(), validation=dict(ibi_w1_ms=12.5)), path)
+        config["context"]["init_checkpoint"] = str(path)
+        model = pt.build_model(config, len(channels))
+        info = pt.load_initial_weights(model, config, channels, scaler)
+        self.assertEqual((info["checkpoint_epoch"], info["checkpoint_ibi_w1_ms"]), (7, 12.5))
+        for name, tensor in base.state_dict().items():
+            self.assertTrue(torch.equal(model.state_dict()[name], tensor), name)
+        other = dict(scaler, subjects=scaler["subjects"][1:])                    # e.g. another fold
+        with self.assertRaisesRegex(ValueError, "other participants"):
+            pt.load_initial_weights(pt.build_model(config, len(channels)), config, channels, other)
+        self.assertIsNone(pt.load_initial_weights(base, base_config, channels, scaler))
+
+    def test_context_run_trains_resumes_and_old_runs_still_resume(self):
+        import torch
+        import ppg_generation as pg
+        import ppg_training as pt
+        from scripts import train_ppg
+
+        config = self.config()
+        config_path = self.folder / "context.json"
+        config_path.write_text(json.dumps(config))
+        out = self.folder / "context_run"
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            train_ppg.main(["--config", str(config_path), "--output-dir", str(out), "--check-only"])
+        text = printed.getvalue()
+        check = json.loads(text[text.index("{"):])         # after S4's extension notice
+        self.assertEqual(check["model_output_shape"], [1, 1, 1500])
+        self.assertGreater(check["context"]["training_windows_with_previous"], 0)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            first = train_ppg.main(["--config", str(config_path), "--output-dir", str(out), "--device", "cpu",
+                                    "--allow-cpu"])
+            self.assertEqual(first["status"], "completed")
+            second = train_ppg.main(["--resume", str(out), "--epochs", "2", "--device", "cpu", "--allow-cpu"])
+        self.assertEqual(second["status"], "completed")
+        rows = list(csv.DictReader((out / "metrics.csv").read_text().splitlines()))
+        self.assertEqual([int(r["epoch"]) for r in rows], [1, 2])
+        self.assertTrue(all(np.isfinite(float(r["train_loss"])) and np.isfinite(float(r["ibi_w1_ms"])) for r in rows))
+        best = torch.load(out / "best.pt", map_location="cpu", weights_only=False)
+        self.assertTrue(any(k.startswith("cross_attention.") for k in best["ema"]))
+        self.assertTrue((out / "source" / "context_model.py").is_file())
+        with self.assertRaisesRegex(ValueError, "not implemented yet"):
+            pg.load_generator(out / "best.pt", "cpu")
+        from scripts import check_context
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            checked = check_context.main([str(out), "--device", "cpu", "--sample",
+                                          "--output-dir", str(self.folder / "context_check")])
+        self.assertTrue((self.folder / "context_check" / "context_check.json").is_file())
+        self.assertEqual(checked["checkpoint_epoch"], 2)
+        for row in checked["denoising"].values():
+            self.assertEqual(len(row["attention_share"]), 1)
+            self.assertTrue(all(np.isfinite(row[v]["x0_mse"]) for v in ("real", "next_masked", "both_masked")))
+        self.assertEqual(set(checked["sampling"]), {"real", "both_masked"})
+
+        # warm start from a base run of the same participants
+        base_path, base_out = self.folder / "base.json", self.folder / "base_run"
+        base_path.write_text(json.dumps(self.base_config()))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            train_ppg.main(["--config", str(base_path), "--output-dir", str(base_out), "--device", "cpu", "--allow-cpu"])
+            warm = self.config(init_checkpoint=str(base_out / "best.pt"))
+            (self.folder / "warm.json").write_text(json.dumps(warm))
+            train_ppg.main(["--config", str(self.folder / "warm.json"), "--output-dir", str(self.folder / "warm_run"),
+                            "--device", "cpu", "--allow-cpu"])
+        summary = json.loads((self.folder / "warm_run" / "run_summary.json").read_text())
+        self.assertEqual(summary["initialized_from"]["checkpoint_epoch"], 1)
+
+        # a run saved before the context key existed (folds 0-4 now) continues unchanged
+        legacy = self.folder / "legacy_run"
+        import shutil
+        shutil.copytree(base_out, legacy)
+        saved = json.loads((legacy / "config.json").read_text())
+        saved.pop("context")
+        (legacy / "config.json").write_text(json.dumps(saved))
+        state = torch.load(legacy / "state.pt", map_location="cpu", weights_only=False)
+        state["config"].pop("context")
+        torch.save(state, legacy / "state.pt")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            longer = train_ppg.main(["--resume", str(legacy), "--epochs", "2", "--device", "cpu", "--allow-cpu"])
+        self.assertEqual(longer["status"], "completed")
+        self.assertNotIn("context", json.loads((base_out / "run_summary.json").read_text()))
+        model, _ = pg.load_generator(legacy / "best.pt", "cpu")            # base generators still load
+        self.assertNotIn("cross_attention", dict(model.named_children()))
+
+
+if __name__ == "__main__":
+    unittest.main()

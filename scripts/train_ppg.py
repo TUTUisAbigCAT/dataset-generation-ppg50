@@ -10,6 +10,10 @@ Quick GPU test in a debugjob (2 short epochs, then a resumed third one):
   python scripts/train_ppg.py --output-dir RUNS/smoke --epochs 2 --max-steps-per-epoch 50 --validation-windows 4
   python scripts/train_ppg.py --resume RUNS/smoke --epochs 3
 
+Cross-attention to the windows t-1 and t+1 (context_model.py): a config with
+  "context": {"enabled": true, "init_checkpoint": "<best.pt of the same fold>"}
+(other context keys: ppg_training.DEFAULTS); then scripts/check_context.py RUN_DIR shows whether it is used.
+
 Run folder: config.json, run_summary.json (participants, windows, validation choice, scaler),
 metrics.csv (one row per epoch), best.pt (lowest validation IBI W1), last.pt, state.pt (resume),
 checkpoints/epoch_XXX.pt (every 10 epochs),
@@ -56,7 +60,8 @@ def parse_args(argv=None):
 
 def snapshot_source(destination):
     destination.mkdir(parents=True, exist_ok=True)
-    for name in ("ppg_training.py", "ppg_extraction.py", "diffusion_schedule.py", "apnea_labels.py"):
+    for name in ("ppg_training.py", "ppg_extraction.py", "diffusion_schedule.py", "apnea_labels.py",
+                 "context_model.py"):
         shutil.copy2(ROOT / name, destination / name)
     for name in ("TSImputers", "utils"):
         target = destination / name
@@ -101,13 +106,19 @@ def main(argv=None):
         model = pt.build_model(config, len(trainer.channels)).to(device)
         window = torch.from_numpy(trainer.cohort.window_array(*trainer.training_windows[0]))[None].to(device)
         with torch.no_grad():
-            out = model(window, torch.zeros(1, 1, dtype=torch.long, device=device))
+            extra = ()
+            if pt.context_enabled(config):                   # the neighbours of that window go through too
+                neighbours, available = trainer.cohort.context_arrays(*trainer.training_windows[0])
+                extra = (model.encode_context(torch.from_numpy(neighbours)[None].to(device),
+                                              torch.from_numpy(available)[None].to(device)),)
+            out = model(window, torch.zeros(1, 1, dtype=torch.long, device=device), *extra)
         parameters = sum(p.numel() for p in model.parameters())
         print(json.dumps(dict(status="check_passed", output_directory=str(output), model_parameters=parameters,
                               model_output_shape=list(out.shape),
                               **{k: summary[k] for k in ("channels", "window_samples", "training_subjects",
                                                          "training_windows", "validation_subjects",
-                                                         "validation_windows", "skipped_subjects")}),
+                                                         "validation_windows", "skipped_subjects", "context")
+                                 if k in summary}),
                          indent=1), flush=True)
         return dict(status="checked", summary=summary)
     import torch

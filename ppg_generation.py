@@ -62,6 +62,9 @@ def load_generator(checkpoint_path, device):
     config = weights["config"]
     if config["window_epochs"] != 1:
         raise ValueError("Night generation supports models with window_epochs = 1")
+    if pt.context_enabled(config):
+        raise ValueError(f"{checkpoint_path} attends to the neighbouring windows (context); whole-night "
+                         "generation for such models is not implemented yet")
     if list(pt.channel_names(config)) != list(weights["channels"]):
         raise ValueError(f"{checkpoint_path}: stored channels {weights['channels']} do not match its configuration")
     model = pt.build_model(config, len(weights["channels"]))
