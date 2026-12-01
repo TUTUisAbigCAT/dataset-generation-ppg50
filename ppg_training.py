@@ -65,7 +65,7 @@ DEFAULTS = dict(
                    terminal_alpha_bar=1e-8),
     # cross-attention to the windows t-1 and t+1 (context_model.py); off: the independent-window model
     context=dict(enabled=False, patch_samples=10, encoder_layers=2, heads=4, rope_min_period_s=1.0,
-                 rope_max_period_s=200.0, drop_prev=0.15, drop_next=0.3, init_checkpoint=None),
+                 rope_max_period_s=200.0, drop_prev=0.15, drop_next=0.3, init_checkpoint=None, attention="cross"),
 )
 
 
@@ -119,6 +119,8 @@ def load_config(path=None, overrides=None):
             raise ValueError("context needs 0 < rope_min_period_s < rope_max_period_s")
         if not (0 <= c["drop_prev"] <= 1 and 0 <= c["drop_next"] <= 1):
             raise ValueError("context.drop_prev and drop_next are probabilities")
+        if c["attention"] not in ("cross", "self"):
+            raise ValueError("context.attention is 'cross' or 'self'")
     return config
 
 
@@ -365,7 +367,8 @@ def build_model(config, in_channels):
         c = config["context"]
         model = ContextSSSDS4Imputer(*arguments, context_channels=len(context_channels(config)),
                                      patch_samples=c["patch_samples"], encoder_layers=c["encoder_layers"],
-                                     heads=c["heads"], rope_periods_s=(c["rope_min_period_s"], c["rope_max_period_s"]))
+                                     heads=c["heads"], rope_periods_s=(c["rope_min_period_s"], c["rope_max_period_s"]),
+                                     attention=c.get("attention", "cross"))
     else:
         model = SSSDS4Imputer(*arguments)
     materialize_storage(model)
@@ -552,7 +555,7 @@ def _without_epochs(config):
     config = copy.deepcopy(config)
     config["training"].pop("epochs", None)
     config.setdefault("stage_condition", "light")        # a run saved before the key existed used "light"
-    config.setdefault("context", copy.deepcopy(DEFAULTS["context"]))     # ... and had no context
+    config["context"] = dict(copy.deepcopy(DEFAULTS["context"]), **config.get("context", {}))   # ... or older keys
     return config
 
 

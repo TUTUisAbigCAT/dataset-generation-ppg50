@@ -384,3 +384,137 @@ class NightCheckTests(unittest.TestCase):
         self.assertFalse(np.allclose(real[6:10], bridged[6:10]))
         np.testing.assert_array_equal(saved[f"bridge_independent_{sid}"][6:10], saved[f"independent_{sid}"][6:10])
         self.assertTrue((self.folder / "night" / "subjects.csv").is_file())
+
+
+@unittest.skipUnless(HAVE_TORCH, "torch is needed")
+class SelfAttentionTests(unittest.TestCase):
+    """context.attention = "self": [t-1 tokens, t, t+1 tokens] through one self-attention, t's outputs kept."""
+
+    @classmethod
+    def setUpClass(cls):
+        from test_ppg_training import tiny_config, write_cohort
+
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.folder = Path(cls.temporary.name)
+        cls.data, cls.metadata = write_cohort(cls.folder)
+        cls.tiny_config = staticmethod(tiny_config)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temporary.cleanup()
+
+    def config(self, **context):
+        return self.tiny_config(self.data, self.metadata, self.folder / "runs",
+                                context=dict(CONTEXT, **dict(dict(attention="self"), **context)))
+
+    def models(self):
+        import torch
+        import ppg_training as pt
+
+        torch.manual_seed(0)
+        base = pt.build_model(self.tiny_config(self.data, self.metadata, self.folder / "runs"), 11).eval()
+        with torch.no_grad():
+            for parameter in base.final_conv[2].parameters():
+                parameter.normal_()
+        model = pt.build_model(self.config(), 11).eval()
+        model.load_state_dict(base.state_dict(), strict=False)
+        return base, model
+
+    def test_config(self):
+        import ppg_training as pt
+
+        self.assertEqual(pt.load_config(None, {})["context"]["attention"], "cross")
+        self.assertEqual(pt.build_model(self.config(), 11).attention, "self")
+        with self.assertRaisesRegex(ValueError, "attention"):
+            self.config(attention="both")
+
+    def test_starts_as_base_and_attends_within_t_without_neighbours(self):
+        import torch
+        import ppg_training as pt
+
+        base, model = self.models()
+        x, steps = torch.randn(3, 1500, 11), torch.tensor([[0], [2], [3]])
+        neighbours = torch.randn(3, 2, 1500, len(pt.context_channels(self.config())))
+        both, none = torch.ones(3, 2, dtype=torch.bool), torch.zeros(3, 2, dtype=torch.bool)
+        with torch.no_grad():
+            expected = base(x, steps)
+            torch.testing.assert_close(model(x, steps, model.encode_context(neighbours, both)), expected,
+                                       atol=1e-6, rtol=1e-6)                                  # W_out = 0
+            for attention in model.cross_attention:
+                attention.out.weight.normal_(0, 0.5)
+            alone = model(x, steps, model.encode_context(neighbours, none))
+            self.assertTrue(torch.isfinite(alone).all())
+            self.assertGreater(float((alone - expected).abs().max()), 1e-4)        # attends within t
+            only_prev = torch.tensor([[True, False]] * 3)
+            changed = neighbours.clone()
+            changed[:, 1] += 5.0
+            torch.testing.assert_close(model(x, steps, model.encode_context(changed, only_prev)),
+                                       model(x, steps, model.encode_context(neighbours, only_prev)),
+                                       atol=1e-6, rtol=1e-6)                         # a masked t+1 is ignored
+
+    def test_equals_full_self_attention_keeping_t(self):
+        """Explicit self-attention over [t-1 tokens, t, t+1 tokens], then t's outputs, gives the same block."""
+        import torch
+        import torch.nn.functional as F
+        import ppg_training as pt
+        from context_model import rotate
+
+        _, model = self.models()
+        attention = model.cross_attention[0]
+        with torch.no_grad():
+            attention.out.weight.normal_(0, 0.5)
+            attention.out.bias.normal_(0, 0.1)
+            h = torch.randn(2, 16, 1500)
+            neighbours = torch.randn(2, 2, 1500, len(pt.context_channels(self.config())))
+            available = torch.tensor([[True, True], [False, True]])
+            context = model.encode_context(neighbours, available)
+            got = attention(h, context, (model.query_cos, model.query_sin), (model.key_cos, model.key_sin))
+
+            B, n = 2, context["tokens"].shape[1] // 2
+            x = attention.norm(h.transpose(1, 2))
+            seq = torch.cat((context["tokens"][:, :n], x, context["tokens"][:, n:]), dim=1)        # t-1, t, t+1
+            cos = torch.cat((model.key_cos[:n], model.query_cos, model.key_cos[n:]))
+            sin = torch.cat((model.key_sin[:n], model.query_sin, model.key_sin[n:]))
+            split = lambda z: z.view(B, seq.shape[1], attention.heads, -1).transpose(1, 2)
+            q, k, v = split(attention.q(seq)), split(attention.k(seq)), split(attention.v(seq))
+            q, k = rotate(q, cos, sin), rotate(k, cos, sin)
+            mask = torch.cat((context["neighbour_mask"][:, :n], torch.ones(B, 1500, dtype=torch.bool),
+                              context["neighbour_mask"][:, n:]), dim=1)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[:, None, None, :])
+            out = attention.out(out.transpose(1, 2).reshape(B, seq.shape[1], -1))[:, n:n + 1500]   # keep t
+            torch.testing.assert_close(got, h + out.transpose(1, 2), atol=1e-5, rtol=1e-5)
+
+    def test_trains_checks_and_old_context_runs_resume(self):
+        import torch
+        from scripts import check_context, train_ppg
+
+        base, cross, selfc = (self.folder / f"{n}.json" for n in ("base", "cross", "self"))
+        base.write_text(json.dumps(self.tiny_config(self.data, self.metadata, self.folder / "runs")))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            train_ppg.main(["--config", str(base), "--output-dir", str(self.folder / "base_run"), "--device", "cpu",
+                            "--allow-cpu"])
+            init = str(self.folder / "base_run" / "best.pt")
+            selfc.write_text(json.dumps(self.config(init_checkpoint=init)))
+            train_ppg.main(["--config", str(selfc), "--output-dir", str(self.folder / "self_run"), "--device", "cpu",
+                            "--allow-cpu"])
+            checked = check_context.main([str(self.folder / "self_run"), "--device", "cpu", "--sample",
+                                          "--output-dir", str(self.folder / "self_check")])
+            cross.write_text(json.dumps(self.tiny_config(self.data, self.metadata, self.folder / "runs",
+                                                         context=dict(CONTEXT, init_checkpoint=init))))
+            train_ppg.main(["--config", str(cross), "--output-dir", str(self.folder / "cross_run"), "--device", "cpu",
+                            "--allow-cpu"])
+        self.assertEqual(set(checked["sampling"]), {"real", "previous_only", "both_masked", "baseline"})
+        best = torch.load(self.folder / "self_run" / "best.pt", map_location="cpu", weights_only=False)
+        self.assertEqual(best["config"]["context"]["attention"], "self")
+
+        # a context run saved before context.attention existed (v1, v2a, v2b) resumes as cross-attention
+        run = self.folder / "cross_run"
+        saved = json.loads((run / "config.json").read_text())
+        saved["context"].pop("attention")
+        (run / "config.json").write_text(json.dumps(saved))
+        state = torch.load(run / "state.pt", map_location="cpu", weights_only=False)
+        state["config"]["context"].pop("attention")
+        torch.save(state, run / "state.pt")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            longer = train_ppg.main(["--resume", str(run), "--epochs", "2", "--device", "cpu", "--allow-cpu"])
+        self.assertEqual(longer["status"], "completed")

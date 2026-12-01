@@ -25,6 +25,13 @@ t+1 already give each side its own learned offset (the patch bias), which is wha
 A missing neighbour (night edge, gap in the recording, unusable epoch, or dropped during training) is
 masked out; with both missing the attention adds nothing and the output is the base model's.
 
+attention = "self" (config context.attention): in every block the sequence [t-1 tokens, the 1500 samples of
+t, t+1 tokens] goes through one self-attention and only the outputs at t's samples are kept (those at the
+neighbour tokens are discarded). Because the neighbours' outputs are thrown away, this is computed exactly as
+attention with queries from t and keys / values from the whole sequence (the same q, k, v projections for
+every element; RoPE on the same seconds axis). Compared with "cross", t also attends to its own samples, in
+one softmax with the neighbours; with both neighbours missing it is self-attention within t.
+
 The upstream code (TSImputers, utils) is used unchanged: the residual block's forward is repeated here
 with the attention inserted.
 """
@@ -96,9 +103,12 @@ class ContextEncoder(nn.Module):
 class CrossAttention(nn.Module):
     """Cross-attention of the block's hidden state [B, C, L] to the neighbour tokens (zero output at start)."""
 
-    def __init__(self, channels, dim, heads):
+    def __init__(self, channels, dim, heads, include_self=False):
         super().__init__()
+        if include_self and channels != dim:
+            raise ValueError("self-attention needs the block width equal to the token width")
         self.heads = heads
+        self.include_self = include_self
         self.norm = nn.LayerNorm(channels)
         self.q = nn.Linear(channels, dim, bias=False)
         self.k = nn.Linear(dim, dim, bias=False)
@@ -111,13 +121,22 @@ class CrossAttention(nn.Module):
         B, _, L = h.shape
         tokens = context["tokens"]
         N = tokens.shape[1]
-        q = self.q(self.norm(h.transpose(1, 2))).view(B, L, self.heads, -1).transpose(1, 2)   # [B, H, L, d]
+        x = self.norm(h.transpose(1, 2))                                                      # [B, L, C]
+        q = self.q(x).view(B, L, self.heads, -1).transpose(1, 2)                              # [B, H, L, d]
         k = self.k(tokens).view(B, N, self.heads, -1).transpose(1, 2)                         # [B, H, N, d]
         v = self.v(tokens).view(B, N, self.heads, -1).transpose(1, 2)
         q, k = rotate(q, *query_rope), rotate(k, *key_rope)
-        a = F.scaled_dot_product_attention(q, k, v, attn_mask=context["mask"][:, None, None, :])
-        a = self.out(a.transpose(1, 2).reshape(B, L, -1)) * context["any"][:, None, None]
-        return h + a.transpose(1, 2)
+        if not self.include_self:
+            a = F.scaled_dot_product_attention(q, k, v, attn_mask=context["mask"][:, None, None, :])
+            a = self.out(a.transpose(1, 2).reshape(B, L, -1)) * context["any"][:, None, None]
+            return h + a.transpose(1, 2)
+        # self: keys / values also from t's own samples (always present), then the neighbour tokens
+        k_t = rotate(self.k(x).view(B, L, self.heads, -1).transpose(1, 2), *query_rope)
+        v_t = self.v(x).view(B, L, self.heads, -1).transpose(1, 2)
+        mask = torch.cat((torch.ones(B, L, dtype=torch.bool, device=h.device), context["neighbour_mask"]), dim=1)
+        a = F.scaled_dot_product_attention(q, torch.cat((k_t, k), dim=2), torch.cat((v_t, v), dim=2),
+                                           attn_mask=mask[:, None, None, :])
+        return h + self.out(a.transpose(1, 2).reshape(B, L, -1)).transpose(1, 2)
 
 
 def block_with_attention(block, attention, x, embed, context, query_rope, key_rope):
@@ -138,7 +157,7 @@ class ContextSSSDS4Imputer(SSSDS4Imputer):
     def __init__(self, in_channels, res_channels, skip_channels, out_channels, num_res_layers,
                  diffusion_step_embed_dim_in, diffusion_step_embed_dim_mid, diffusion_step_embed_dim_out,
                  s4_lmax, s4_d_state, s4_dropout, s4_bidirectional, s4_layernorm, *,
-                 context_channels, patch_samples, encoder_layers, heads, rope_periods_s):
+                 context_channels, patch_samples, encoder_layers, heads, rope_periods_s, attention="cross"):
         super().__init__(in_channels, res_channels, skip_channels, out_channels, num_res_layers,
                          diffusion_step_embed_dim_in, diffusion_step_embed_dim_mid, diffusion_step_embed_dim_out,
                          s4_lmax, s4_d_state, s4_dropout, s4_bidirectional, s4_layernorm)
@@ -152,8 +171,12 @@ class ContextSSSDS4Imputer(SSSDS4Imputer):
             return ContextEncoder(context_channels, res_channels, dim, patch_samples, encoder_layers, s4_lmax,
                                   s4_d_state, s4_dropout)
 
+        if attention not in ("cross", "self"):
+            raise ValueError("attention must be 'cross' or 'self'")
+        self.attention = attention
         self.context_prev, self.context_next = encoder(), encoder()
-        self.cross_attention = nn.ModuleList(CrossAttention(dim, dim, heads) for _ in range(num_res_layers))
+        self.cross_attention = nn.ModuleList(CrossAttention(dim, dim, heads, include_self=attention == "self")
+                                             for _ in range(num_res_layers))
         self.times = dict(query=query_times(s4_lmax), previous=token_times(s4_lmax, patch_samples, -1),
                           next=token_times(s4_lmax, patch_samples, +1))
         periods = rope_periods(dim // heads, *rope_periods_s)
@@ -170,10 +193,10 @@ class ContextSSSDS4Imputer(SSSDS4Imputer):
         """
         tokens = torch.cat((self.context_prev(neighbours[:, 0]), self.context_next(neighbours[:, 1])), dim=1)
         per_side = tokens.shape[1] // 2
-        mask = available.bool().repeat_interleave(per_side, dim=1)
-        any_neighbour = mask.any(dim=1)
-        mask = mask | ~any_neighbour[:, None]              # no neighbour: attend anywhere, the output is zeroed
-        return dict(tokens=tokens, mask=mask, any=any_neighbour.to(tokens.dtype))
+        neighbour_mask = available.bool().repeat_interleave(per_side, dim=1)
+        any_neighbour = neighbour_mask.any(dim=1)
+        mask = neighbour_mask | ~any_neighbour[:, None]    # cross, no neighbour: attend anywhere, output zeroed
+        return dict(tokens=tokens, mask=mask, neighbour_mask=neighbour_mask, any=any_neighbour.to(tokens.dtype))
 
     def forward(self, input_data, timesteps, context=None):
         if context is None:
