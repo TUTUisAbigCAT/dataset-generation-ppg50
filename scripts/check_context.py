@@ -1,7 +1,7 @@
 r"""Is a context model (context_model.py) using its neighbours? Reads a run; writes a new folder only.
 
   python scripts/check_context.py RUN_DIR [--checkpoint last|best|<epoch>] [--sample] [--baseline BEST_PT]
-                                  [--switch-steps 150 100 50] [--device cuda] [--output-dir DIR]
+                                  [--device cuda] [--output-dir DIR]
 
 On the run's validation windows (rebuilt from its config, with their real neighbours) and the checkpoint's EMA
 weights, three versions of the same model on the same noise: real neighbours, t+1 masked, both masked (the base
@@ -15,12 +15,7 @@ model's path):
                     the base model the run started from (--baseline, default the run's context.init_checkpoint).
                     Each: IBI W1, mean IBI bias, beats per window (ppg_training.validation_metrics) and, per stage,
                     W1, heart rate and the median SDNN and RMSSD of a window's beats (as validation_by_stage.py).
-                    Per stage also the variability split: slow drift (range of the 5-beat moving average),
-                    beat-to-beat (SD of the beats around it) and the share of windows with a beat > 15% off
-                    the window median.
                     The windows go to sampled_windows.npz (real, stages, owners, window rows, gen_<variant>).
-  --switch-steps    with --sample, also real_s<S> and previous_only_s<S> for each S: the neighbours are given for
-                    diffusion steps T-1 .. S and masked for S-1 .. 0 (coarse structure with them, detail without).
 Writes context_check.json (also printed). GPU recommended for --sample (4 x the validation of one epoch).
 """
 from __future__ import annotations
@@ -55,8 +50,6 @@ def parse_args(argv=None):
     parser.add_argument("--sample", action="store_true", help="also run the whole reverse process (4 variants)")
     parser.add_argument("--baseline", type=Path, default=None,
                         help="base checkpoint for --sample (default: the run's context.init_checkpoint, if set)")
-    parser.add_argument("--switch-steps", type=int, nargs="*", default=[],
-                        help="with --sample: also mask the neighbours from these diffusion steps down to 0")
     parser.add_argument("--device", default=None, help="cuda (default when available) or cpu")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--output-dir", type=Path, default=None,
@@ -143,48 +136,6 @@ SUMMARY_KEYS = ("ibi_w1_ms", "ibi_mean_bias_ms", "beats_per_window_gen", "beats_
                 "valid_fraction_gen", "std_gen")
 
 
-def window_variability(ibi):
-    """Per window [N, 3]: slow drift (ms, range of the 5-beat moving average), beat-to-beat (ms, SD of the beats
-    around that average) and 1.0 if a beat lies more than 15% from the window median; NaN under 8 beats."""
-    out = np.full((len(ibi), 3), np.nan)
-    for i, row in enumerate(ibi):
-        beats = vbs.beat_intervals(row) * 1000.0
-        if beats.size >= 8:
-            trend = np.convolve(beats, np.ones(5) / 5, mode="valid")
-            median = np.median(beats)
-            out[i] = (trend.max() - trend.min(), (beats[2:-2] - trend).std(),
-                      float((np.abs(beats - median) > 0.15 * median).any()))
-    return out
-
-
-def variability_rows(name, stages, gen, real):
-    """Per stage (and all): median drift and beat-to-beat, share of windows with a spike, generated and real."""
-    rows = []
-    groups = [(n, stages == c) for c, n in vbs.STAGES.items()] + [("all", np.ones(len(stages), bool))]
-    for stage, m in groups:
-        g, r = gen[m], real[m]
-        row = dict(variant=name, stage=stage, windows=int(m.sum()))
-        for k, column in (("drift_ms", 0), ("beat_to_beat_ms", 1), ("spike_share", 2)):
-            reduce = np.nanmean if column == 2 else np.nanmedian
-            row[k] = float(reduce(g[:, column])) if np.isfinite(g[:, column]).any() else None
-            row[f"real_{k}"] = float(reduce(r[:, column])) if np.isfinite(r[:, column]).any() else None
-        rows.append(row)
-    return rows
-
-
-def variability_table(rows, title):
-    fmt = lambda v: "     -" if v is None else f"{v:6.1f}"
-    lines = [f"{title}  (variability split, gen / real)",
-             f"  {'stage':5s} {'win':>4s}   {'slow drift ms':>15s}   {'beat-to-beat ms':>17s}   {'windows with a spike':>20s}"]
-    for r in rows:
-        if r["windows"]:
-            share = lambda v: "    -" if v is None else f"{100 * v:4.0f}%"
-            lines.append(f"  {r['stage']:5s} {r['windows']:4d}   {fmt(r['drift_ms'])} / {fmt(r['real_drift_ms'])}"
-                         f"   {fmt(r['beat_to_beat_ms'])} / {fmt(r['real_beat_to_beat_ms'])}"
-                         f"     {share(r['spike_share'])} / {share(r['real_spike_share'])}")
-    return "\n".join(lines)
-
-
 def load_baseline(path, weights, device):
     """The base generator the comparison needs: same channels and the same training participants."""
     import ppg_generation as pg
@@ -197,7 +148,7 @@ def load_baseline(path, weights, device):
     return base
 
 
-def sample_variants(trainer, model, baseline, arrays, owners, context, schedule, config, switch_steps=()):
+def sample_variants(trainer, model, baseline, arrays, owners, context, schedule, config):
     """Generated windows, scores and per-stage HRV of every variant, all on the validation noise."""
     windows = trainer.validation_windows
     stages = np.array([int(trainer.cohort.records[sid]["stages"][row]) for sid, row in windows])
@@ -205,31 +156,20 @@ def sample_variants(trainer, model, baseline, arrays, owners, context, schedule,
     generated = {}
     for name, keep in SAMPLE_VARIANTS:
         generated[name] = trainer.generate(model, arrays, schedule, (context[0], context[1] & np.array(keep)))
-    for s in switch_steps:
-        for name, keep in SAMPLE_VARIANTS[:2]:
-            generated[f"{name}_s{s}"] = trainer.generate(model, arrays, schedule,
-                                                         (context[0], context[1] & np.array(keep)), context_until=s)
     if baseline is not None:
         generated["baseline"] = trainer.generate(baseline, arrays, schedule)
     ibi_real, _ = pt.derived_ibi(real, config)
     hrv_real = vbs.window_hrv(ibi_real)
-    var_real = window_variability(ibi_real)
     scores, tables, real_by_stage = {}, [], {}
     for name, gen in generated.items():
         summary, _ = pt.validation_metrics(gen, real, owners, config)
         ibi_gen, _ = pt.derived_ibi(gen, config)
         rows = vbs.stage_rows(name, None, stages, owners, ibi_gen, ibi_real, vbs.window_hrv(ibi_gen), hrv_real)
-        variability = variability_rows(name, stages, window_variability(ibi_gen), var_real)
-        tables.append(vbs.table(rows, name) + "\n" + variability_table(variability, name))
+        tables.append(vbs.table(rows, name))
         by_stage = {r["stage"]: {k: r.get(k) for k in ("windows", "w1_ms", "hr_gen", "sdnn_gen", "rmssd_gen")}
                     for r in rows}
-        for v in variability:
-            by_stage[v["stage"]].update({k: v[k] for k in ("drift_ms", "beat_to_beat_ms", "spike_share")})
         real_by_stage = {r["stage"]: {k: r.get(k) for k in ("windows", "hr_real", "sdnn_real", "rmssd_real")}
                          for r in rows}
-        for v in variability:
-            real_by_stage[v["stage"]].update({k: v[f"real_{k}"] for k in ("drift_ms", "beat_to_beat_ms",
-                                                                          "spike_share")})
         scores[name] = dict({k: summary[k] for k in SUMMARY_KEYS}, by_stage=by_stage)
     arrays_out = dict(real=real.astype(np.float32), stages=stages, owners=np.array(owners),
                       window_rows=np.array([row for _, row in windows]),
@@ -250,9 +190,6 @@ def main(argv=None):
     arrays, owners = trainer._validation_arrays()
     context = trainer._validation_context()
     schedule = pt.build_diffusion(config, device)
-    bad = [s for s in args.switch_steps if not 0 < s < schedule["T"]]
-    if bad:
-        raise SystemExit(f"--switch-steps must lie in 1 .. {schedule['T'] - 1}: {bad}")
     steps = sorted({min(schedule["T"] - 1, int(round(f * schedule["T"]))) for f in STEP_FRACTIONS})
     result = dict(run=str(run), checkpoint=str(path), checkpoint_epoch=weights.get("epoch"), device=str(device),
                   validation_windows=len(arrays),
@@ -264,9 +201,8 @@ def main(argv=None):
         baseline_path = args.baseline or config["context"].get("init_checkpoint")
         baseline = load_baseline(Path(baseline_path), weights, device) if baseline_path else None
         result["baseline"] = str(baseline_path) if baseline_path else None
-        result["switch_steps"] = list(args.switch_steps)
         result["sampling"], result["sampling_real_by_stage"], tables, sampled_arrays = sample_variants(
-            trainer, model, baseline, arrays, owners, context, schedule, config, args.switch_steps)
+            trainer, model, baseline, arrays, owners, context, schedule, config)
     if args.output_dir is None:
         output = DEFAULT_OUTPUT / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     else:

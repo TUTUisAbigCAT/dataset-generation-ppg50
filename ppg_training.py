@@ -444,13 +444,10 @@ def diffusion_loss(model, batch, schedule, *, context=None):
     return torch.nn.functional.mse_loss(predicted, noise.permute(0, 2, 1))
 
 
-def sample(model, conditions, schedule, *, generator=None, context=None, context_until=0):
+def sample(model, conditions, schedule, *, generator=None, context=None):
     """DDPM reverse process for the PPG channel given clean conditions [B, L, C] (channel 0 ignored).
 
     context: (neighbours, available) as in diffusion_loss, encoded once for all steps.
-    context_until: from this diffusion step down to 0 the neighbours are masked, so the high-noise steps
-    (the window's level and slow structure) see them and the low-noise steps (beat-to-beat detail) do not;
-    0 (default) keeps them for every step.
 
     x_{t-1} = (x_t - beta_t / sqrt(1 - alpha_bar_t) * eps) / sqrt(alpha_t) + sigma_t z, with
     sigma_t = sqrt(beta_t (1 - alpha_bar_{t-1}) / (1 - alpha_bar_t)) (posterior standard deviation)
@@ -462,12 +459,10 @@ def sample(model, conditions, schedule, *, generator=None, context=None, context
     device = x.device
     x[:, :, 0] = torch.randn(x.shape[:2], generator=generator, device="cpu").to(device)
     with torch.no_grad():
-        extra = masked = () if context is None else (model.encode_context(*context),)
-        if context is not None and context_until > 0:
-            masked = (model.encode_context(context[0], torch.zeros_like(context[1])),)
+        extra = () if context is None else (model.encode_context(*context),)
         for step in range(schedule["T"] - 1, -1, -1):
             times = torch.full((x.shape[0], 1), step, device=device, dtype=torch.long)
-            eps = model(x, times, *(extra if step >= context_until else masked))[:, 0, :]
+            eps = model(x, times, *extra)[:, 0, :]
             alpha, alpha_bar, beta = (schedule[k][step, 0] for k in ("alphas", "alpha_bars", "betas"))
             mean = (x[:, :, 0] - beta / torch.sqrt(1 - alpha_bar) * eps) / torch.sqrt(alpha)
             if step > 0:
@@ -770,7 +765,7 @@ class Trainer:
         _save_json(self.output / "status.json", dict(status="completed", epoch=t["epochs"], best=best))
         return dict(status="completed", epoch=t["epochs"], best=best)
 
-    def generate(self, model, arrays, schedule, context=None, context_until=0):
+    def generate(self, model, arrays, schedule, context=None):
         import torch
 
         v = self.config["validation"]
@@ -780,6 +775,5 @@ class Trainer:
             conditions = torch.from_numpy(arrays[lo:lo + v["batch_size"]]).to(self.device)
             extra = None if context is None else tuple(
                 torch.from_numpy(c[lo:lo + v["batch_size"]]).to(self.device) for c in context)
-            out.append(sample(model, conditions, schedule, generator=generator, context=extra,
-                              context_until=context_until).cpu().numpy())
+            out.append(sample(model, conditions, schedule, generator=generator, context=extra).cpu().numpy())
         return np.concatenate(out).astype(np.float32)

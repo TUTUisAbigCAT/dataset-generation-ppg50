@@ -1,8 +1,7 @@
 r"""Whole-night continuity of a context model vs the base model (reads runs; writes a new folder only).
 
   python scripts/context_night_check.py CONTEXT_RUN [--checkpoint last] [--baseline BEST_PT] [--subjects S ...]
-                                       [--hours 2] [--stages Deep REM] [--switch-step S] [--device cuda] [--seed 7]
-                                       [--output-dir DIR]
+                                       [--hours 2] [--stages Deep REM] [--device cuda] [--seed 7] [--output-dir DIR]
 
 For each participant (default: the run's validation participants) the first --hours of stored 30-s epochs, with
 their real conditions, in five versions:
@@ -23,10 +22,7 @@ Per version, every window's IBI on its own through ppg_training.derived_ibi (as 
   r with real   correlation of the window mean heart rate with the real night's
   run level     for the bridges: generated - real mean heart rate of each replaced run (bpm)
   HRV           median SDNN and RMSSD of a window's beats (all, by stage, and over the replaced windows) and mean
-                heart rate by stage (validation_by_stage.py's definitions); and the variability split of
-                check_context.py: slow drift, beat-to-beat, share of windows with a spike
---switch-step S: the context model sees its neighbours for diffusion steps T-1 .. S only and generates the
-                 low-noise steps S-1 .. 0 without them (rollout and bridge_context; 0 = always).
+                heart rate by stage (validation_by_stage.py's definitions)
 Writes night_check.json, subjects.csv, night_windows.npz (every version) and summary.txt (also printed).
 GPU: the rollout is sequential, about --hours * 120 epochs x the diffusion steps.
 """
@@ -71,8 +67,6 @@ def parse_args(argv=None):
     parser.add_argument("--hours", type=float, default=2.0, help="first hours of each night (stored epochs)")
     parser.add_argument("--stages", nargs="+", default=["Deep", "REM"], choices=sorted(STAGE_CODES),
                         help="stages whose runs the bridges replace")
-    parser.add_argument("--switch-step", type=int, default=0,
-                        help="mask the neighbours from this diffusion step down to 0 (0: never)")
     parser.add_argument("--device", default=None, help="cuda (default when available) or cpu")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--batch-size", type=int, default=64, help="independent windows per call")
@@ -118,12 +112,12 @@ def load_nights(cohort, subjects, hours, config):
 
 
 # --------------------------------------------------------------------------- generation
-def sample_batch(model, conditions, schedule, device, generator, context=None, context_until=0):
+def sample_batch(model, conditions, schedule, device, generator, context=None):
     import torch
 
     c = torch.from_numpy(conditions).to(device)
     ctx = None if context is None else tuple(torch.from_numpy(a).to(device) for a in context)
-    return pt.sample(model, c, schedule, generator=generator, context=ctx, context_until=context_until).cpu().numpy()
+    return pt.sample(model, c, schedule, generator=generator, context=ctx).cpu().numpy()
 
 
 def neighbour(night, row, columns, ppg=None):
@@ -145,7 +139,7 @@ def generate_independent(model, nights, schedule, device, generator, batch_size)
     return result
 
 
-def generate_rollout(model, nights, schedule, device, generator, columns, context_until=0):
+def generate_rollout(model, nights, schedule, device, generator, columns):
     """Left to right, all participants at once: t-1 = the window just generated (if no gap), t+1 masked."""
     out = {sid: np.zeros_like(n["real"]) for sid, n in nights.items()}
     length = nights[next(iter(nights))]["real"].shape[1]
@@ -158,8 +152,7 @@ def generate_rollout(model, nights, schedule, device, generator, columns, contex
             if k > 0 and nights[sid]["contiguous"][k]:
                 neighbours[i, 0] = neighbour(nights[sid], k - 1, columns, out[sid][k - 1])
                 available[i, 0] = True
-        generated = sample_batch(model, conditions, schedule, device, generator, (neighbours, available),
-                                 context_until)
+        generated = sample_batch(model, conditions, schedule, device, generator, (neighbours, available))
         for i, sid in enumerate(sids):
             out[sid][k] = generated[i]
     return out
@@ -180,7 +173,7 @@ def bridge_neighbours(night, start, stop, j, columns, spliced):
     return neighbours, available
 
 
-def generate_bridge(model, nights, runs, schedule, device, generator, columns, context_until=0):
+def generate_bridge(model, nights, runs, schedule, device, generator, columns):
     """The real nights with every run regenerated left to right by the context model (all runs at once)."""
     spliced = {sid: n["real"].copy() for sid, n in nights.items()}
     tasks = [(sid, a, b) for sid, rs in runs.items() for a, b in rs]
@@ -189,7 +182,7 @@ def generate_bridge(model, nights, runs, schedule, device, generator, columns, c
         conditions = np.stack([nights[sid]["conditions"][a + j] for sid, a, _ in active])
         pairs = [bridge_neighbours(nights[sid], a, b, j, columns, spliced[sid]) for sid, a, b in active]
         generated = sample_batch(model, conditions, schedule, device, generator,
-                                 (np.stack([p[0] for p in pairs]), np.stack([p[1] for p in pairs])), context_until)
+                                 (np.stack([p[0] for p in pairs]), np.stack([p[1] for p in pairs])))
         for i, (sid, a, _) in enumerate(active):
             spliced[sid][a + j] = generated[i]
     return spliced
@@ -236,8 +229,7 @@ def describe(series, nights, config):
     out = {}
     for sid, night in nights.items():
         ibi, _ = pt.derived_ibi(series[sid], config)
-        out[sid] = dict(hrv=vbs.window_hrv(ibi), variability=cc.window_variability(ibi),
-                        jumps=seam_jumps(ibi, night["contiguous"], night["usable"]))
+        out[sid] = dict(hrv=vbs.window_hrv(ibi), jumps=seam_jumps(ibi, night["contiguous"], night["usable"]))
     return out
 
 
@@ -250,7 +242,6 @@ def summarize(name, d, real, nights, runs):
     """One version's scores next to the real night's at the same windows and seams."""
     jumps_gen, jumps_real, lag1, r_real, per_subject = [], [], [], [], []
     hrv_gen, hrv_real, stages, replaced_gen, replaced_real, levels = [], [], [], [], [], []
-    var_gen, var_real, replaced_var_gen, replaced_var_real = [], [], [], []
     seams = {t: ([], []) for t in SEAM_TYPES}
     for sid, night in nights.items():
         g, r = d[sid], real[sid]
@@ -263,8 +254,6 @@ def summarize(name, d, real, nights, runs):
         r_real.append(correlation(hr, np.where(night["usable"], r["hrv"][:, 0], np.nan)))
         hrv_gen.append(g["hrv"][night["usable"]])
         hrv_real.append(r["hrv"][night["usable"]])
-        var_gen.append(g["variability"][night["usable"]])
-        var_real.append(r["variability"][night["usable"]])
         stages.append(night["stages"][night["usable"]])
         in_run = np.zeros(len(night["stages"]), bool)
         for a, b in runs.get(sid, []):
@@ -281,8 +270,6 @@ def summarize(name, d, real, nights, runs):
         replaced = in_run & night["usable"]
         replaced_gen.append(g["hrv"][replaced])
         replaced_real.append(r["hrv"][replaced])
-        replaced_var_gen.append(g["variability"][replaced])
-        replaced_var_real.append(r["variability"][replaced])
         per_subject.append(dict(version=name, subject=sid, windows=int(night["usable"].sum()),
                                 seam_jump_median_bpm=median(g["jumps"][both]),
                                 real_seam_jump_median_bpm=median(r["jumps"][both]),
@@ -292,35 +279,26 @@ def summarize(name, d, real, nights, runs):
     cat = lambda parts: np.concatenate(parts) if parts else np.zeros(0)
     jg, jr = cat(jumps_gen), cat(jumps_real)
     hg, hr_, st = cat(hrv_gen).reshape(-1, 3), cat(hrv_real).reshape(-1, 3), cat(stages)
-    vg, vr = cat(var_gen).reshape(-1, 3), cat(var_real).reshape(-1, 3)
     out = dict(seams=int(jg.size), seam_jump_median_bpm=median(jg), real_seam_jump_median_bpm=median(jr),
                seam_jump_mean_bpm=float(np.nanmean(jg)) if jg.size else float("nan"),
                real_seam_jump_mean_bpm=float(np.nanmean(jr)) if jr.size else float("nan"),
                lag1_r_median=median(lag1), r_with_real_median=median(r_real),
                sdnn_ms=median(hg[:, 1]), rmssd_ms=median(hg[:, 2]),
-               real_sdnn_ms=median(hr_[:, 1]), real_rmssd_ms=median(hr_[:, 2]),
-               beat_to_beat_ms=median(vg[:, 1]), real_beat_to_beat_ms=median(vr[:, 1]), by_stage={})
+               real_sdnn_ms=median(hr_[:, 1]), real_rmssd_ms=median(hr_[:, 2]), by_stage={})
     for stage, code in STAGE_CODES.items():
         m = st == code
         out["by_stage"][stage] = dict(windows=int(m.sum()), hr_bpm=float(np.nanmean(hg[m, 0])) if m.any() else None,
                                       real_hr_bpm=float(np.nanmean(hr_[m, 0])) if m.any() else None,
                                       sdnn_ms=median(hg[m, 1]), rmssd_ms=median(hg[m, 2]),
-                                      real_sdnn_ms=median(hr_[m, 1]), real_rmssd_ms=median(hr_[m, 2]),
-                                      drift_ms=median(vg[m, 0]), beat_to_beat_ms=median(vg[m, 1]),
-                                      spike_share=float(np.nanmean(vg[m, 2])) if m.any() else None,
-                                      real_drift_ms=median(vr[m, 0]), real_beat_to_beat_ms=median(vr[m, 1]),
-                                      real_spike_share=float(np.nanmean(vr[m, 2])) if m.any() else None)
+                                      real_sdnn_ms=median(hr_[m, 1]), real_rmssd_ms=median(hr_[m, 2]))
     if runs:
         rg, rr = cat(replaced_gen).reshape(-1, 3), cat(replaced_real).reshape(-1, 3)
-        rvg, rvr = cat(replaced_var_gen).reshape(-1, 3), cat(replaced_var_real).reshape(-1, 3)
         levels = np.asarray(levels, dtype=float)
         out.update(runs=int(sum(len(v) for v in runs.values())), replaced_windows=int(rg.shape[0]),
                    run_level_abs_error_median_bpm=median(np.abs(levels)),
                    run_level_bias_mean_bpm=float(np.nanmean(levels)) if levels.size else float("nan"),
                    replaced_sdnn_ms=median(rg[:, 1]), replaced_rmssd_ms=median(rg[:, 2]),
                    real_replaced_sdnn_ms=median(rr[:, 1]), real_replaced_rmssd_ms=median(rr[:, 2]),
-                   replaced_beat_to_beat_ms=median(rvg[:, 1]), real_replaced_beat_to_beat_ms=median(rvr[:, 1]),
-                   replaced_drift_ms=median(rvg[:, 0]), real_replaced_drift_ms=median(rvr[:, 0]),
                    seam_types={kind: dict(seams=int(cat(g).size), jump_median_bpm=median(cat(g)),
                                           real_jump_median_bpm=median(cat(r)))
                                for kind, (g, r) in seams.items()})
@@ -331,8 +309,7 @@ def report(result):
     v = result["versions"]
     fmt = lambda x: "   -" if x is None or not np.isfinite(x) else f"{x:5.2f}" if abs(x) < 10 else f"{x:5.1f}"
     lines = [f"{len(result['subjects'])} participants, first {result['hours']} h, {result['windows']} windows; "
-             f"bridges replace runs of {', '.join(result['stages'])}; neighbours masked from diffusion step "
-             f"{result['switch_step']} down (0 = never)",
+             f"bridges replace runs of {', '.join(result['stages'])}",
              "",
              "free nights        seam jump bpm (gen / real)   lag-1 r   r with real   SDNN / RMSSD ms (gen / real)"]
     for name in ("real", "independent", "rollout"):
@@ -351,8 +328,6 @@ def report(result):
                      f"   {fmt(s['replaced_sdnn_ms'])} / {fmt(s['replaced_rmssd_ms'])}"
                      f"   ({fmt(s['real_replaced_sdnn_ms'])} / {fmt(s['real_replaced_rmssd_ms'])}),"
                      f" {s['runs']} runs, {s['replaced_windows']} windows")
-        lines.append(f"  {'':16s} replaced windows slow drift {fmt(s['replaced_drift_ms'])} ({fmt(s['real_replaced_drift_ms'])}),"
-                     f" beat-to-beat {fmt(s['replaced_beat_to_beat_ms'])} ({fmt(s['real_replaced_beat_to_beat_ms'])})")
     lines += ["", "by stage (free nights)   HR bpm            SDNN ms             RMSSD ms",
               "                         real indep roll   real indep roll     real indep roll"]
     for stage in STAGE_CODES:
@@ -363,17 +338,6 @@ def report(result):
                      + " ".join(fmt(b[n]["hr_bpm"]) for n in b) + "   "
                      + " ".join(fmt(b[n]["sdnn_ms"]) for n in b) + "    "
                      + " ".join(fmt(b[n]["rmssd_ms"]) for n in b))
-    lines += ["", "variability split (free nights)   slow drift ms      beat-to-beat ms     windows with a spike",
-              "                                  real indep roll    real indep roll     real  indep  roll"]
-    pct = lambda x: "    -" if x is None or not np.isfinite(x) else f"{100 * x:4.0f}%"
-    for stage in STAGE_CODES:
-        b = {name: v[name]["by_stage"][stage] for name in ("real", "independent", "rollout")}
-        if not b["real"]["windows"]:
-            continue
-        lines.append(f"  {stage:5s}                           "
-                     + " ".join(fmt(b[n]["drift_ms"]) for n in b) + "   "
-                     + " ".join(fmt(b[n]["beat_to_beat_ms"]) for n in b) + "   "
-                     + " ".join(pct(b[n]["spike_share"]) for n in b))
     return "\n".join(lines)
 
 
@@ -383,8 +347,6 @@ def main(argv=None):
     args = parse_args(argv)
     if args.hours <= 0:
         raise SystemExit("--hours must be positive")
-    if args.switch_step < 0:
-        raise SystemExit("--switch-step must be >= 0")
     run = args.run.expanduser().resolve()
     output = (args.output_dir.expanduser().resolve() if args.output_dir
               else DEFAULT_OUTPUT / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
@@ -409,14 +371,12 @@ def main(argv=None):
 
     independent = generate_independent(baseline, nights, schedule, device, generator(1), args.batch_size)
     series = dict(real={sid: n["real"] for sid, n in nights.items()}, independent=independent,
-                  rollout=generate_rollout(model, nights, schedule, device, generator(2), columns, args.switch_step),
+                  rollout=generate_rollout(model, nights, schedule, device, generator(2), columns),
                   bridge_independent=splice(nights, runs, independent),
-                  bridge_context=generate_bridge(model, nights, runs, schedule, device, generator(3), columns,
-                                                 args.switch_step))
+                  bridge_context=generate_bridge(model, nights, runs, schedule, device, generator(3), columns))
     described = {name: describe(series[name], nights, config) for name in VERSIONS}
     result = dict(run=str(run), checkpoint=str(path), checkpoint_epoch=weights.get("epoch"), baseline=str(baseline_path),
                   device=str(device), subjects=subjects, hours=args.hours, stages=args.stages,
-                  switch_step=args.switch_step,
                   windows=int(sum(len(n["stages"]) for n in nights.values())), versions={})
     subject_rows = []
     for name in VERSIONS:

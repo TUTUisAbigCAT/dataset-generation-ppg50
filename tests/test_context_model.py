@@ -339,7 +339,7 @@ class NightCheckTests(unittest.TestCase):
         config, _, nights = self.nights()
         seen = []
 
-        def fake(model, conditions, schedule, device, generator, context=None, context_until=0):
+        def fake(model, conditions, schedule, device, generator, context=None):
             seen.append(context)
             return np.full(conditions.shape[:2], float(len(seen)), np.float32)     # step k returns k + 1
 
@@ -355,17 +355,6 @@ class NightCheckTests(unittest.TestCase):
         self.assertEqual(seen[3][1].tolist(), [[True, False]] * 2)  # t+1 always masked
         self.assertFalse(seen[8][1].any())                         # after the gap: no neighbour
         np.testing.assert_array_equal(out["S002"][13], 14.0)
-        switches = []
-        def record(model, conditions, schedule, device, generator, context=None, context_until=0):
-            switches.append(context_until)
-            return np.zeros(conditions.shape[:2], np.float32)
-
-        nc.sample_batch = record
-        try:
-            nc.generate_rollout(None, nights, None, "cpu", None, pt.context_channels(config), context_until=60)
-        finally:
-            nc.sample_batch = original
-        self.assertEqual(set(switches), {60})                    # the switch reaches every sampling call
 
     def test_end_to_end(self):
         from scripts import check_context, context_night_check, train_ppg
@@ -495,29 +484,6 @@ class SelfAttentionTests(unittest.TestCase):
             out = attention.out(out.transpose(1, 2).reshape(B, seq.shape[1], -1))[:, n:n + 1500]   # keep t
             torch.testing.assert_close(got, h + out.transpose(1, 2), atol=1e-5, rtol=1e-5)
 
-    def test_switching_the_neighbours_off_for_the_low_noise_steps(self):
-        import torch
-        import ppg_training as pt
-
-        _, model = self.models()
-        with torch.no_grad():
-            for attention in model.cross_attention:
-                attention.out.weight.normal_(0, 0.5)
-        config = self.config()
-        schedule = pt.build_diffusion(config, torch.device("cpu"))
-        x = torch.randn(2, 1500, 11)
-        neighbours = torch.randn(2, 2, 1500, len(pt.context_channels(config)))
-        both, none = torch.ones(2, 2, dtype=torch.bool), torch.zeros(2, 2, dtype=torch.bool)
-        run = lambda avail, until=None: pt.sample(model, x, schedule, generator=torch.Generator().manual_seed(3),
-                                                  context=(neighbours, avail),
-                                                  **({} if until is None else dict(context_until=until)))
-        with_all, masked = run(both), run(none)
-        torch.testing.assert_close(run(both, 0), with_all, atol=0, rtol=0)               # default: always given
-        torch.testing.assert_close(run(both, schedule["T"]), masked, atol=1e-6, rtol=1e-6)   # never given
-        halfway = run(both, schedule["T"] // 2)
-        self.assertGreater(float((halfway - with_all).abs().max()), 1e-5)
-        self.assertGreater(float((halfway - masked).abs().max()), 1e-5)
-
     def test_trains_checks_and_old_context_runs_resume(self):
         import torch
         from scripts import check_context, train_ppg
@@ -532,24 +498,12 @@ class SelfAttentionTests(unittest.TestCase):
             train_ppg.main(["--config", str(selfc), "--output-dir", str(self.folder / "self_run"), "--device", "cpu",
                             "--allow-cpu"])
             checked = check_context.main([str(self.folder / "self_run"), "--device", "cpu", "--sample",
-                                          "--switch-steps", "2", "--output-dir", str(self.folder / "self_check")])
-            with self.assertRaises(SystemExit):
-                check_context.main([str(self.folder / "self_run"), "--device", "cpu", "--sample",
-                                    "--switch-steps", "4", "--output-dir", str(self.folder / "bad_check")])
-            from scripts import context_night_check
-            night = context_night_check.main([str(self.folder / "self_run"), "--device", "cpu", "--hours", "0.1",
-                                              "--switch-step", "2", "--output-dir", str(self.folder / "self_night")])
+                                          "--output-dir", str(self.folder / "self_check")])
             cross.write_text(json.dumps(self.tiny_config(self.data, self.metadata, self.folder / "runs",
                                                          context=dict(CONTEXT, init_checkpoint=init))))
             train_ppg.main(["--config", str(cross), "--output-dir", str(self.folder / "cross_run"), "--device", "cpu",
                             "--allow-cpu"])
-        self.assertEqual(set(checked["sampling"]), {"real", "previous_only", "both_masked", "baseline",
-                                                    "real_s2", "previous_only_s2"})
-        self.assertEqual(checked["switch_steps"], [2])
-        self.assertIn("beat_to_beat_ms", checked["sampling"]["real_s2"]["by_stage"]["all"])
-        self.assertIn("beat_to_beat_ms", checked["sampling_real_by_stage"]["all"])
-        self.assertEqual(night["switch_step"], 2)
-        self.assertIn("replaced_beat_to_beat_ms", night["versions"]["bridge_context"])
+        self.assertEqual(set(checked["sampling"]), {"real", "previous_only", "both_masked", "baseline"})
         best = torch.load(self.folder / "self_run" / "best.pt", map_location="cpu", weights_only=False)
         self.assertEqual(best["config"]["context"]["attention"], "self")
 
