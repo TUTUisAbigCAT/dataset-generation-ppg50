@@ -264,3 +264,123 @@ class ContextModelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAVE_TORCH, "torch is needed")
+class NightCheckTests(unittest.TestCase):
+    """scripts/context_night_check.py: night structure, seams, neighbours and a tiny end-to-end run."""
+
+    @classmethod
+    def setUpClass(cls):
+        from test_ppg_training import tiny_config, write_cohort
+
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.folder = Path(cls.temporary.name)
+        cls.data, cls.metadata = write_cohort(cls.folder)
+        cls.tiny_config = staticmethod(tiny_config)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temporary.cleanup()
+
+    def nights(self, **context):
+        import ppg_training as pt
+        from scripts import context_night_check as nc
+
+        config = self.tiny_config(self.data, self.metadata, self.folder / "runs", context=dict(CONTEXT, **context))
+        cohort = pt.PpgCohort(config)
+        cohort.fit_scaler(cohort.subjects)
+        return config, cohort, nc.load_nights(cohort, ["S001", "S002"], 1.0, config)
+
+    def test_runs_respect_gaps(self):
+        from scripts import context_night_check as nc
+
+        _, _, nights = self.nights()
+        n = nights["S001"]                     # stages 0 0 1 2 2 2 3 3 | 4 4 2 2 0 0 (gap before row 8)
+        self.assertEqual(n["contiguous"].tolist(), [False] + [True] * 7 + [False] + [True] * 5)
+        self.assertEqual(nc.runs_of(n["stages"], n["contiguous"], {3, 4}), [(6, 8), (8, 10)])
+        self.assertEqual(nc.runs_of(n["stages"], n["contiguous"], {2}), [(3, 6), (10, 12)])
+        self.assertEqual(nc.runs_of(np.array([3, 3]), np.array([False, True]), {3}), [(0, 2)])
+
+    def test_seam_jumps(self):
+        from scripts import context_night_check as nc
+
+        ibi = np.zeros((3, 750))
+        ibi[0], ibi[1] = 1.0, 0.75                                # 60 bpm, then 80 bpm
+        ibi[2, :50] = 0.75                                        # too few valid samples in its first 5 s
+        jumps = nc.seam_jumps(ibi, np.array([False, True, True]), np.ones(3, bool))
+        self.assertTrue(np.isnan(jumps[0]) and np.isnan(jumps[2]))
+        self.assertAlmostEqual(jumps[1], 20.0)
+        self.assertTrue(np.isnan(nc.seam_jumps(ibi, np.array([False, False, True]), np.ones(3, bool))[1]))  # gap
+        self.assertTrue(np.isnan(nc.seam_jumps(ibi, np.array([False, True, True]), np.array([True, False, True]))[1]))
+
+    def test_bridge_neighbours_follow_training_rules(self):
+        import ppg_training as pt
+        from scripts import context_night_check as nc
+
+        config, _, nights = self.nights()
+        n, columns = nights["S001"], pt.context_channels(config)
+        spliced = n["real"] + 7.0                                  # stands for the windows generated so far
+        _, avail = nc.bridge_neighbours(n, 6, 8, 0, columns, spliced)
+        self.assertEqual(avail.tolist(), [False, False])           # epoch 5 is not usable
+        neigh, avail = nc.bridge_neighbours(n, 6, 8, 1, columns, spliced)
+        self.assertEqual(avail.tolist(), [True, False])            # the generated epoch 6; epoch 8 is after a gap
+        np.testing.assert_array_equal(neigh[0, :, 0], spliced[6])
+        _, avail = nc.bridge_neighbours(n, 8, 10, 0, columns, spliced)
+        self.assertEqual(avail.tolist(), [False, False])           # epoch 7 is before the gap
+        neigh, avail = nc.bridge_neighbours(n, 8, 10, 1, columns, spliced)
+        self.assertEqual(avail.tolist(), [True, True])             # last window: the real epoch 10 after the run
+        np.testing.assert_array_equal(neigh[1], n["conditions"][10][:, columns])
+
+    def test_rollout_feeds_back_what_it_generated(self):
+        import ppg_training as pt
+        from scripts import context_night_check as nc
+
+        config, _, nights = self.nights()
+        seen = []
+
+        def fake(model, conditions, schedule, device, generator, context=None):
+            seen.append(context)
+            return np.full(conditions.shape[:2], float(len(seen)), np.float32)     # step k returns k + 1
+
+        original = nc.sample_batch
+        nc.sample_batch = fake
+        try:
+            out = nc.generate_rollout(None, nights, None, "cpu", None, pt.context_channels(config))
+        finally:
+            nc.sample_batch = original
+        self.assertEqual(len(seen), 14)                            # one call per epoch, both participants at once
+        self.assertFalse(seen[0][1].any())                         # the first window: no neighbour
+        np.testing.assert_array_equal(seen[3][0][:, 0, :, 0], 3.0)  # epoch 3 sees what epoch 2 got
+        self.assertEqual(seen[3][1].tolist(), [[True, False]] * 2)  # t+1 always masked
+        self.assertFalse(seen[8][1].any())                         # after the gap: no neighbour
+        np.testing.assert_array_equal(out["S002"][13], 14.0)
+
+    def test_end_to_end(self):
+        from scripts import check_context, context_night_check, train_ppg
+
+        base, warm = self.folder / "base.json", self.folder / "warm.json"
+        base.write_text(json.dumps(self.tiny_config(self.data, self.metadata, self.folder / "runs")))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            train_ppg.main(["--config", str(base), "--output-dir", str(self.folder / "base_run"), "--device", "cpu",
+                            "--allow-cpu"])
+            warm.write_text(json.dumps(self.tiny_config(
+                self.data, self.metadata, self.folder / "runs",
+                context=dict(CONTEXT, init_checkpoint=str(self.folder / "base_run" / "best.pt")))))
+            train_ppg.main(["--config", str(warm), "--output-dir", str(self.folder / "ctx_run"), "--device", "cpu",
+                            "--allow-cpu"])
+            out = context_night_check.main([str(self.folder / "ctx_run"), "--device", "cpu", "--hours", "0.1",
+                                            "--output-dir", str(self.folder / "night")])
+        self.assertEqual(out["windows"], 2 * 12)                   # 0.1 h = 12 epochs, the 2 validation participants
+        v = out["versions"]
+        self.assertEqual(set(v), {"real", "independent", "rollout", "bridge_independent", "bridge_context"})
+        self.assertEqual(v["real"]["seam_jump_median_bpm"], v["real"]["real_seam_jump_median_bpm"])
+        self.assertEqual(v["bridge_context"]["runs"], 4)            # (6, 8) and (8, 10) for both participants
+        self.assertIn("into_run", v["bridge_independent"]["seam_types"])
+        saved = np.load(self.folder / "night" / "night_windows.npz")
+        sid = out["subjects"][0]
+        real, bridged = saved[f"real_{sid}"], saved[f"bridge_context_{sid}"]
+        np.testing.assert_array_equal(real[:6], bridged[:6])        # outside the runs the night stays real
+        self.assertFalse(np.allclose(real[6:10], bridged[6:10]))
+        np.testing.assert_array_equal(saved[f"bridge_independent_{sid}"][6:10], saved[f"independent_{sid}"][6:10])
+        self.assertTrue((self.folder / "night" / "subjects.csv").is_file())
