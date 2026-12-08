@@ -356,6 +356,37 @@ class NightCheckTests(unittest.TestCase):
         self.assertFalse(seen[8][1].any())                         # after the gap: no neighbour
         np.testing.assert_array_equal(out["S002"][13], 14.0)
 
+    def test_teacher_uses_the_real_previous_epoch(self):
+        import ppg_training as pt
+        from scripts import context_night_check as nc
+
+        config, _, nights = self.nights()
+        columns = pt.context_channels(config)
+        seen = []
+
+        def fake(model, conditions, schedule, device, generator, context=None):
+            seen.append((conditions.copy(), context[0].copy(), context[1].copy()))
+            return np.full(conditions.shape[:2], 5.0, np.float32)
+
+        original = nc.sample_batch
+        nc.sample_batch = fake
+        try:
+            out = nc.generate_teacher(None, nights, None, "cpu", None, columns, batch_size=1000)
+        finally:
+            nc.sample_batch = original
+        self.assertEqual(len(seen), 1)                              # every window at once: nothing to wait for
+        _, neigh, avail = seen[0]
+        order = [(sid, k) for sid, n in nights.items() for k in range(len(n["stages"]))]
+        n = nights["S001"]
+        rows = {key: i for i, key in enumerate(order)}
+        self.assertFalse(avail[rows[("S001", 0)]].any())            # the first window: no neighbour
+        np.testing.assert_array_equal(neigh[rows[("S001", 3)], 0], n["conditions"][2][:, columns])   # real epoch 2
+        self.assertEqual(avail[rows[("S001", 3)]].tolist(), [True, False])                            # t+1 masked
+        self.assertFalse(avail[rows[("S001", 6)]].any())            # epoch 5 is not usable
+        self.assertFalse(avail[rows[("S001", 8)]].any())            # after the gap
+        self.assertFalse(avail[:, 1].any())
+        np.testing.assert_array_equal(out["S002"], 5.0)
+
     def test_end_to_end(self):
         from scripts import check_context, context_night_check, train_ppg
 
@@ -373,7 +404,7 @@ class NightCheckTests(unittest.TestCase):
                                             "--output-dir", str(self.folder / "night")])
         self.assertEqual(out["windows"], 2 * 12)                   # 0.1 h = 12 epochs, the 2 validation participants
         v = out["versions"]
-        self.assertEqual(set(v), {"real", "independent", "rollout", "bridge_independent", "bridge_context"})
+        self.assertEqual(set(v), {"real", "independent", "rollout", "teacher", "bridge_independent", "bridge_context"})
         self.assertEqual(v["real"]["seam_jump_median_bpm"], v["real"]["real_seam_jump_median_bpm"])
         self.assertEqual(v["bridge_context"]["runs"], 4)            # (6, 8) and (8, 10) for both participants
         self.assertIn("into_run", v["bridge_independent"]["seam_types"])
