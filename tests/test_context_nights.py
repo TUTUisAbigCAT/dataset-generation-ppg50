@@ -123,6 +123,68 @@ class ContextNightTests(unittest.TestCase):
         with self.assertRaises(SystemExit):                              # not in the cohort
             self.generate("unknown", "--subjects", "S777")
 
+    def bridge(self, name, selection, sampler=None, run=None):
+        from scripts import generate_context_bridge as gcb
+
+        path = self.folder / f"{name}.json"
+        path.write_text(json.dumps(selection))
+        with contextlib.redirect_stdout(io.StringIO()):
+            return gcb.main(["--run", str(run or self.ctx_run), "--checkpoint", "last", "--epochs-json", str(path),
+                             "--output-dir", str(self.folder / name), "--device", "cpu", "--allow-cpu"],
+                            sampler=sampler)
+
+    def test_bridge_regenerates_chosen_epochs_from_real_neighbours(self):
+        import ppg_training as pt
+        from scripts import generate_context_bridge as gcb
+        from scripts import generate_context_nights as gcn
+
+        calls = []
+
+        def fake(model, conditions, schedule, device, generator, context):
+            calls.append((conditions.copy(), context[0].copy(), context[1].copy()))
+            return np.full(conditions.shape[:2], 100.0 + len(calls), np.float32)
+
+        result = self.bridge("bridged", {"S001": [12, 3, 6, 7, 8]}, sampler=fake)
+        self.assertEqual((result["runs"], result["windows"]), (4, 5))     # 3 | 6, 7 | 8 (after the gap) | 12
+        self.assertEqual(len(calls), 2)                                    # step 0: four runs, step 1: one
+        _, neigh, avail = calls[0]
+        _, weights, config = gcn.load_model(self.ctx_run / "last.pt", "cpu")
+        cohort = pt.PpgCohort(config)
+        cohort.scaler = weights["scaler"]
+        columns = pt.context_channels(config)
+        self.assertEqual(avail.tolist(), [[True, True], [False, False], [False, True], [True, True]])
+        np.testing.assert_array_equal(neigh[0, 0], cohort.window_array("S001", 2)[:, columns])     # real before
+        np.testing.assert_array_equal(neigh[0, 1], cohort.window_array("S001", 4)[:, columns])     # real after
+        _, neigh, avail = calls[1]
+        self.assertEqual(avail.tolist(), [[True, False]])                  # 7: generated 6 before, 8 after the gap
+        np.testing.assert_array_equal(neigh[0, 0, :, 0], 101.0)
+        with np.load(self.folder / "bridged" / "subjects" / "S001.npz") as z:
+            ppg, bridged = z["generated_ppg"], z["bridged"]
+            self.assertEqual(sorted(np.flatnonzero(bridged).tolist()), [3, 6, 7, 8, 12])
+            np.testing.assert_array_equal(ppg[7], 102.0)
+            np.testing.assert_array_equal(ppg[3], 101.0)
+            np.testing.assert_array_equal(ppg[0], cohort.window_array("S001", 0)[:, 0])
+            self.assertEqual(z["apnea_25hz"].shape, (14, 750))
+        manifest = json.loads((self.folder / "bridged" / "generation.json").read_text())
+        self.assertEqual(manifest["selection"]["windows"], 5)
+        self.assertIn("data_dir", manifest)
+        self.assertEqual(gcb.runs_of([1, 2, 4], np.array([0, 1, 2, 3, 4])), [(1, 3), (4, 5)])
+        with self.assertRaises(SystemExit):                                # never overwritten
+            self.bridge("bridged", {"S001": [3]}, sampler=fake)
+        with self.assertRaises(SystemExit):
+            self.bridge("unknown", {"S777": [3]}, sampler=fake)
+        with self.assertRaises(SystemExit):
+            self.bridge("outside", {"S001": [14]}, sampler=fake)
+
+    def test_bridge_output_converts_to_ibi(self):
+        from scripts import ppg_nights_to_ibi
+
+        self.bridge("bridge_ibi", {"S001": [3, 4, 9], "S002": [0, 13]})
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ppg_nights_to_ibi.main(["--nights", str(self.folder / "bridge_ibi")])
+        nights = self.folder / "bridge_ibi" / "ibi_elgendi_local_fix" / "night_npz"
+        self.assertEqual(sorted(p.name for p in nights.glob("S*.npz")), ["S001.npz", "S002.npz"])
+
     def test_ibi_conversion_reads_the_output(self):
         from scripts import ppg_nights_to_ibi
 
