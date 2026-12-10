@@ -6,8 +6,9 @@ EMA for evaluation, and the DDPM reverse step with the posterior standard deviat
 
   * data: one window = `window_epochs` consecutive 30-s epochs of the stored 50 Hz PPG (1500 samples
     per epoch); by default only epochs with epoch_ok (teacher's step 4) are used;
-  * channels: PPG, stage one-hot, AHI/BMI/AGE z-scores, gender F/M and, optionally, a 0/1
-    respiratory-event channel per sample (any of the four DREAMT event columns). The stage one-hot is
+  * channels: PPG, stage one-hot, AHI/BMI/AGE z-scores, gender F/M, optionally a 0/1
+    respiratory-event channel per sample (any of the four DREAMT event columns) and, with hr_condition,
+    the epoch's heart-rate level and beat-to-beat spread from the real PPG (hr_condition.py). The stage one-hot is
     W, Light = N1+N2, REM, Deep with stage_condition "light" (the default, and what a checkpoint without
     the key used) or W, N1, N2, REM, Deep with "n1n2";
   * normalization: per window, PPG minus its median divided by half its 1-99 % range, clipped to
@@ -30,6 +31,7 @@ import time
 
 import numpy as np
 
+import hr_condition as hr
 import ppg_extraction as px
 
 SCHEMA = "ppg50_training_v1"
@@ -66,6 +68,11 @@ DEFAULTS = dict(
     # cross-attention to the windows t-1 and t+1 (context_model.py); off: the independent-window model
     context=dict(enabled=False, patch_samples=10, encoder_layers=2, heads=4, rope_min_period_s=1.0,
                  rope_max_period_s=200.0, drop_prev=0.15, drop_next=0.3, init_checkpoint=None, attention="cross"),
+    # heart-rate level and spread of the real epoch as two more condition channels (hr_condition.py); off: none
+    hr_condition=dict(hr.DEFAULTS),
+    # start from this checkpoint of the same training participants (any model; new hr channels start at zero
+    # weight, a context part missing from it starts new); context.init_checkpoint is the older way for context runs
+    init_checkpoint=None,
 )
 
 
@@ -121,6 +128,9 @@ def load_config(path=None, overrides=None):
             raise ValueError("context.drop_prev and drop_next are probabilities")
         if c["attention"] not in ("cross", "self"):
             raise ValueError("context.attention is 'cross' or 'self'")
+    hr.check(config["hr_condition"])
+    if config["init_checkpoint"] and c.get("init_checkpoint"):
+        raise ValueError("set init_checkpoint or context.init_checkpoint, not both")
     return config
 
 
@@ -143,7 +153,7 @@ def stage_layout(config):
 def channel_names(config):
     names, _ = stage_layout(config)
     return (("PPG",) + tuple("stage_" + s for s in names) + CONTINUOUS + ("gender_F", "gender_M")
-            + ((APNEA_CHANNEL,) if config["apnea_condition"] else ()))
+            + ((APNEA_CHANNEL,) if config["apnea_condition"] else ()) + (hr.HR_CHANNELS if hr.enabled(config) else ()))
 
 
 def window_samples(config):
@@ -183,7 +193,7 @@ class PpgCohort:
         participants = read_participants(config["metadata_path"])
         files = sorted(p for p in self.data_dir.glob("S*.npz") if not p.name.startswith("."))
         excluded = set(config["exclude_subjects"])
-        self.subjects, self.records, self.skipped = [], {}, {}
+        self.subjects, self.records, self.skipped, paths = [], {}, {}, {}
         for path in files:
             sid = path.stem
             if sid in excluded:
@@ -210,8 +220,17 @@ class PpgCohort:
             record.update(continuous=continuous, gender=gender, sid=sid)
             self.records[sid] = record
             self.subjects.append(sid)
+            paths[sid] = path
         if not self.subjects:
             raise ValueError(f"No usable PPG extraction files in {self.data_dir}")
+        if hr.enabled(config):
+            options = hr.options(config)
+            cache = options["cache_dir"] or str(Path(config["output_root"]) / "hr_epoch_stats")
+            stats = hr.all_stats([paths[s] for s in self.subjects], cache, options["workers"])
+            for sid in self.subjects:
+                r = self.records[sid]
+                r["hr"], r["hr_usable"] = hr.conditions(stats[sid], r["epoch_index"], r["epoch_ok"], options,
+                                                        filter_ok=config["epoch_filter"] == "epoch_ok")
         self.report = {}
         report_path = self.data_dir / "report.json"
         if report_path.is_file():
@@ -236,6 +255,14 @@ class PpgCohort:
         mean, std = values.mean(axis=0), values.std(axis=0)
         std = np.where(std > 0, std, 1.0)
         self.scaler = dict(subjects=list(sids), continuous=list(CONTINUOUS), mean=mean.tolist(), std=std.tolist())
+        if hr.enabled(self.config):
+            values = np.concatenate([self.records[s]["hr"][self.records[s]["hr_usable"]] for s in sids])
+            if not len(values):
+                raise ValueError("hr_condition: no usable epochs in the training participants")
+            spread = values.std(axis=0)
+            self.scaler["hr_condition"] = dict(channels=list(hr.HR_CHANNELS), mean=values.mean(axis=0).tolist(),
+                                               std=np.where(spread > 0, spread, 1.0).tolist(),
+                                               usable_epochs=int(len(values)))
         return self.scaler
 
     def window_array(self, sid, first):
@@ -254,6 +281,12 @@ class PpgCohort:
         array[:, 5 + k] = float(r["gender"] == "M")
         if self.config["apnea_condition"]:
             array[:, 6 + k] = r["apnea"][first:first + count].reshape(-1)
+        if hr.enabled(self.config):
+            s = self.scaler["hr_condition"]
+            values = r["hr"][first:first + count]
+            values = np.where(np.isfinite(values), values, np.asarray(s["mean"]))      # no usable epoch at all
+            z = (values - np.asarray(s["mean"])) / np.asarray(s["std"])
+            array[:, -len(hr.HR_CHANNELS):] = np.repeat(z, EPOCH_SAMPLES, axis=0)
         return array
 
     def neighbour_rows(self, sid, row):
@@ -375,15 +408,26 @@ def build_model(config, in_channels):
     return model
 
 
-def load_initial_weights(model, config, channels, scaler):
-    """Start a context model from context.init_checkpoint (a best.pt of the same fold); None if unset.
+INIT_CONV_WEIGHT = "init_conv.0.conv.parametrizations.weight.original1"     # weight-norm direction [res, C, 1]
 
-    The base parameters come from the checkpoint (its EMA weights); the context parameters stay new, and
-    with their zero output projections the model starts as that checkpoint. The checkpoint must have been trained on
-    exactly these training participants (the scaler's list), so a generator of another fold - trained on
-    this fold's test participants - cannot slip in.
+
+def initial_checkpoint(config):
+    """init_checkpoint, or for a context run the older context.init_checkpoint; None if neither is set."""
+    return config.get("init_checkpoint") or (config["context"].get("init_checkpoint") if context_enabled(config) else None)
+
+
+def load_initial_weights(model, config, channels, scaler):
+    """Start from init_checkpoint (or context.init_checkpoint): a checkpoint of the same fold; None if unset.
+
+    The parameters come from the checkpoint (its EMA weights). Parameters the checkpoint lacks start new: the
+    context part of a context run started from an independent model (its zero output projections make the
+    model start as that checkpoint). Condition channels the checkpoint lacks may only be the hr_condition
+    channels, appended last: their input weights start at zero (the weight-norm direction gets zero columns,
+    its norm is unchanged), so the new model again starts as the checkpoint and learns to use them. The
+    checkpoint must have been trained on exactly these training participants (the scaler's list), so a
+    generator of another fold - trained on this fold's test participants - cannot slip in.
     """
-    path = config["context"].get("init_checkpoint") if context_enabled(config) else None
+    path = initial_checkpoint(config)
     if not path:
         return None
     import torch
@@ -393,8 +437,10 @@ def load_initial_weights(model, config, channels, scaler):
     if weights.get("schema") != SCHEMA:
         raise ValueError(f"{path} is not a {SCHEMA} checkpoint")
     saved = weights["config"]
-    if list(weights["channels"]) != list(channels):
-        raise ValueError(f"{path} has channels {weights['channels']}, this run {list(channels)}")
+    old = list(weights["channels"])
+    added = list(channels)[len(old):]
+    if list(channels)[:len(old)] != old or any(c not in hr.HR_CHANNELS for c in added):
+        raise ValueError(f"{path} has channels {old}, this run {list(channels)} (only hr_condition channels may be added)")
     for key in ("window_epochs", "apnea_condition", "normalization", "model", "diffusion"):
         if saved.get(key) != config[key]:
             raise ValueError(f"{path}: '{key}' differs from this run")
@@ -402,14 +448,18 @@ def load_initial_weights(model, config, channels, scaler):
         raise ValueError(f"{path}: 'stage_condition' differs from this run")
     if (weights.get("scaler") or {}).get("subjects") != scaler["subjects"]:
         raise ValueError(f"{path} was trained on other participants (another fold?)")
-    state = weights["ema"] if weights.get("ema") is not None else weights["model"]
+    state = dict(weights["ema"] if weights.get("ema") is not None else weights["model"])
+    if added:
+        direction = state[INIT_CONV_WEIGHT]
+        state[INIT_CONV_WEIGHT] = torch.cat(
+            [direction, direction.new_zeros(direction.shape[0], len(added), *direction.shape[2:])], dim=1)
     result = model.load_state_dict(state, strict=False)
     wrong = [k for k in result.missing_keys if not k.startswith(CONTEXT_PREFIXES)] + list(result.unexpected_keys)
     if wrong:
-        raise ValueError(f"{path} does not fit the base model: {wrong[:5]}")
+        raise ValueError(f"{path} does not fit the model: {wrong[:5]}")
     return dict(checkpoint=str(path), checkpoint_epoch=weights.get("epoch"),
                 checkpoint_ibi_w1_ms=(weights.get("validation") or {}).get("ibi_w1_ms"),
-                loaded_tensors=len(state), new_tensors=len(result.missing_keys))
+                loaded_tensors=len(state), new_tensors=len(result.missing_keys), added_channels=added)
 
 
 def drop_context(available, options):
@@ -556,6 +606,8 @@ def _without_epochs(config):
     config["training"].pop("epochs", None)
     config.setdefault("stage_condition", "light")        # a run saved before the key existed used "light"
     config["context"] = dict(copy.deepcopy(DEFAULTS["context"]), **config.get("context", {}))   # ... or older keys
+    config["hr_condition"] = dict(copy.deepcopy(DEFAULTS["hr_condition"]), **config.get("hr_condition", {}))
+    config.setdefault("init_checkpoint", None)
     return config
 
 
@@ -594,6 +646,8 @@ class Trainer:
                     validation_included_in_training=not self.config["validation"]["held_out"],
                     skipped_subjects=self.cohort.skipped, scaler=self.cohort.scaler,
                     windows_per_training_subject=dict(sorted(counts.items())))
+        if hr.enabled(self.config):
+            out["hr_condition"] = dict(hr.options(self.config), scaler=self.cohort.scaler["hr_condition"])
         if context_enabled(self.config):
             rows = [self.cohort.neighbour_rows(*w) for w in self.training_windows]
             out["context"] = dict(self.config["context"],
