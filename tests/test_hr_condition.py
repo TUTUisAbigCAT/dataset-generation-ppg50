@@ -228,6 +228,7 @@ class CohortAndTrainingTests(unittest.TestCase):
         self.assertEqual(summary["initialized_from"]["added_channels"], ["ibi_level", "ibi_spread"])
         self.assertEqual(summary["channels"][-2:], ["ibi_level", "ibi_spread"])
         self.assertIn("scaler", summary["hr_condition"])
+        self.assertTrue((out / "source" / "hr_condition.py").is_file())          # in the run's code snapshot
         import torch
         trained = torch.load(out / "last.pt", map_location="cpu", weights_only=False)["model"]
         self.assertGreater(float(trained[pt.INIT_CONV_WEIGHT][:, -2:].abs().sum()), 0.0)   # the new inputs learn

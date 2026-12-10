@@ -61,7 +61,7 @@ def parse_args(argv=None):
 def snapshot_source(destination):
     destination.mkdir(parents=True, exist_ok=True)
     for name in ("ppg_training.py", "ppg_extraction.py", "diffusion_schedule.py", "apnea_labels.py",
-                 "context_model.py"):
+                 "context_model.py", "hr_condition.py"):
         shutil.copy2(ROOT / name, destination / name)
     for name in ("TSImputers", "utils"):
         target = destination / name
