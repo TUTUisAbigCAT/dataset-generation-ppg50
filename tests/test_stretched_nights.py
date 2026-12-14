@@ -55,6 +55,29 @@ class MappingTests(unittest.TestCase):
         np.testing.assert_array_equal(rows, again)                    # reproducible per participant
 
 
+class StageRangeTests(unittest.TestCase):
+    def test_stage_ranges_stretch_only_their_stage(self):
+        from scripts import generate_stretched_nights as gs
+
+        stages = np.array([0] * 4 + [2] * 6 + [3] * 4 + [2] * 2)
+        index = np.arange(stages.size)
+        ranges = gs.stage_ranges([("N3", "2", "2")])
+        self.assertEqual(ranges, {3: (2.0, 2.0)})
+        rows, factors = gs.stretch_rows(stages, index, 1.0, 1.0, gs.participant_rng(1, "S001"), ranges)
+        self.assertEqual(rows.tolist(), list(range(10)) + [10, 10, 11, 11, 12, 12, 13, 13] + [14, 15])
+        np.testing.assert_allclose(factors, [1.0, 1.0, 2.0, 1.0])
+        first = gs.first_copies(rows)
+        self.assertEqual(int(first.sum()), 16)                        # every source epoch once
+        self.assertEqual(rows[~first].tolist(), [10, 11, 12, 13])     # the extra Deep copies
+        with self.assertRaises(SystemExit):
+            gs.stage_ranges([("N4", "1", "2")])
+        with self.assertRaises(SystemExit):
+            gs.stage_ranges([("N3", "2", "1")])
+        plain, _ = gs.stretch_rows(stages, index, 0.7, 1.3, gs.participant_rng(1, "S001"))
+        same, _ = gs.stretch_rows(stages, index, 0.7, 1.3, gs.participant_rng(1, "S001"), {})
+        np.testing.assert_array_equal(plain, same)                    # no ranges: as before
+
+
 @unittest.skipUnless(HAVE_STACK, "torch and neurokit2 are needed")
 class StretchedNightTests(unittest.TestCase):
     @classmethod
@@ -125,6 +148,80 @@ class StretchedNightTests(unittest.TestCase):
         self.assertEqual(night["data"].shape, (n * 750, 1))
         real = np.load(out / "ibi_elgendi_local_fix" / "night_npz_real" / "S001.npz")
         self.assertEqual(real["data"].shape, (n * 750, 1))                    # real windows of the source epochs
+
+    def test_deep_only_stretch_reuses_the_plain_night(self):
+        from scripts import generate_ppg_nights
+        from scripts import generate_stretched_nights as gs
+
+        plain = self.folder / "plain"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            generate_ppg_nights.main(["--run", str(self.run_dir), "--output-dir", str(plain), "--device", "cpu",
+                                      "--allow-cpu", "--batch-size", "8", "--subjects", "S001", "S002"])
+        out = self.folder / "deep_only"
+        result, _ = self.generate(out, "--stretch", "1", "1", "--stage-stretch", "N3", "2", "2", "--reuse", str(plain))
+        self.assertEqual(result["written"], 2)
+        with np.load(out / "subjects" / "S001.npz") as z, np.load(plain / "subjects" / "S001.npz") as p:
+            rows, reused = z["source_row"], z["reused"]
+            self.assertEqual(int((z["stages"] == 3).sum()), 2 * int((p["stages"] == 3).sum()))
+            self.assertEqual(rows.size, p["stages"].size + int((p["stages"] == 3).sum()))
+            np.testing.assert_array_equal(z["generated_ppg"][reused], p["generated_ppg"][rows[reused]])
+            self.assertTrue((z["stages"][~reused] == 3).all())             # only Deep copies are new
+            self.assertFalse(np.allclose(z["generated_ppg"][~reused], p["generated_ppg"][rows[~reused]]))
+        manifest = json.loads((out / "generation.json").read_text())
+        self.assertEqual(manifest["options"]["stage_stretch"], {"N3": [2.0, 2.0]})
+
+    def test_hypnogram_transfer_uses_a_training_donor_and_the_persons_own_data(self):
+        import torch
+        import ppg_generation as pg
+        import ppg_training as pt
+        from scripts import ppg_nights_to_ibi
+
+        cohort = pt.PpgCohort(self.config)
+        cohort.scaler = pg.load_generator(self.run_dir / "best.pt", torch.device("cpu"))[1]["scaler"]
+        sids = sorted(cohort.subjects)
+        folds = self.folder / "folds.json"
+        train, val = sids[:3], sids[3:4]
+        folds.write_text(json.dumps(dict(folds=[dict(fold=0, train=train, val=val, test=sids[4:])])))
+        out = self.folder / "transfer"
+        from scripts import generate_stretched_nights as gs
+        args = ["--run", str(self.run_dir), "--output-dir", str(out), "--device", "cpu", "--allow-cpu",
+                "--batch-size", "8", "--hypnogram-from", str(folds), "--fold", "0", "--donor-min-share", "0.1"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = gs.main(args)
+        self.assertEqual(result["written"], 3)                              # the fold's training participants
+        captured = {}
+        real_generate = gs.pg.generate_windows
+
+        def spy(model, conditions, *rest):
+            captured["conditions"] = conditions
+            return real_generate(model, conditions, *rest)
+
+        for sid in train:
+            with np.load(out / "subjects" / f"{sid}.npz") as z:
+                donor = str(z["donor"])
+                self.assertIn(donor, train)
+                self.assertNotEqual(donor, sid)
+                np.testing.assert_array_equal(z["stages"], cohort.records[donor]["stages"])
+                np.testing.assert_array_equal(z["epoch_index"], cohort.records[donor]["epoch_index"])
+        again = self.folder / "transfer_spy"
+        with mock.patch.object(gs.pg, "generate_windows", side_effect=spy), contextlib.redirect_stdout(io.StringIO()):
+            gs.main(["--run", str(self.run_dir), "--output-dir", str(again), "--device", "cpu", "--allow-cpu",
+                     "--batch-size", "8", "--hypnogram-from", str(folds), "--fold", "0", "--subjects", train[0]])
+        with np.load(again / "subjects" / f"{train[0]}.npz") as z:
+            donor = str(z["donor"])
+        k = len(pt.stage_layout(cohort.config)[0])
+        person = slice(1 + k, 6 + k)
+        own = cohort.window_array(train[0], 0)[:, person]
+        np.testing.assert_allclose(captured["conditions"][:, :, person], np.broadcast_to(own, captured["conditions"][:, :, person].shape))
+        donor_stage = cohort.window_array(donor, 0)[:, 1:1 + k]
+        np.testing.assert_allclose(captured["conditions"][0, :, 1:1 + k], donor_stage)   # the donor's stages
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ppg_nights_to_ibi.main(["--nights", str(out), "--workers", "1"])
+        night = np.load(out / "ibi_elgendi_local_fix" / "night_npz" / f"{train[0]}.npz")
+        self.assertIn("donor", night.files)
+        with self.assertRaises(SystemExit):                                   # no stretching in a transfer
+            with contextlib.redirect_stdout(io.StringIO()):
+                gs.main(args[:4] + [str(self.folder / "bad_transfer")] + args[5:] + ["--stage-stretch", "N3", "1", "2"])
 
     def test_refusals(self):
         with self.assertRaises(SystemExit):

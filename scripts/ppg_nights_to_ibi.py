@@ -102,8 +102,9 @@ def event_contrast(ibi, events25, min_samples=125):
     return (float(np.mean(values)) if values else None), len(values)
 
 
-def night_arrays(ibi, stages, epoch_index, apnea25, ahi, *, synthetic, epoch_start_s, method):
-    return dict(data=np.asarray(ibi, np.float32).reshape(-1)[:, None],
+def night_arrays(ibi, stages, epoch_index, apnea25, ahi, *, synthetic, epoch_start_s, method, donor=None):
+    extra = {} if donor is None else dict(donor=np.array(donor))     # epochs (and real windows) of another night
+    return dict(**extra, data=np.asarray(ibi, np.float32).reshape(-1)[:, None],
                 stages=np.repeat(stages.astype(np.int64), px.EPOCH_IBI), fs=np.array(px.FS_IBI),
                 ahi=np.array(np.nan if ahi is None else float(ahi)), synthetic=np.array(bool(synthetic)),
                 stage_mapping=np.array(json.dumps(STAGE_MAPPING, sort_keys=True)), epoch_index=epoch_index,
@@ -119,7 +120,8 @@ def convert_subject(sid, nights, data_dir, output, method, write_nights):
         gen_index = z["epoch_index"].astype(np.int64)
         stages = z["stages"].astype(np.int64)
         apnea25 = z["apnea_25hz"].astype(np.uint8)
-    with np.load(data_dir / f"{sid}.npz") as z:
+        donor = str(z["donor"]) if "donor" in z.files else None      # hypnogram transfer: the donor's epochs
+    with np.load(data_dir / f"{donor or sid}.npz") as z:
         real_index = z["epoch_index"].astype(np.int64)
         position = {int(e): k for k, e in enumerate(real_index)}
         rows = np.array([position[int(e)] for e in gen_index])              # KeyError: epochs do not match
@@ -156,11 +158,14 @@ def convert_subject(sid, nights, data_dir, output, method, write_nights):
                         stages=stages, epoch_index=gen_index, apnea_25hz=apnea25,
                         peak_method=np.array(method))
     if write_nights:
+        if donor is not None:                                          # the night's own participant's AHI
+            with np.load(data_dir / f"{sid}.npz") as z:
+                report = json.loads(str(z["report"])) if "report" in z.files else {}
         ahi = report.get("participant_ahi")
         for folder, ibi, synthetic in (("night_npz", ibi_g, True), ("night_npz_real", ibi_r, False)):
             np.savez_compressed(output / folder / f"{sid}.npz",
                                 **night_arrays(ibi, stages, gen_index, apnea25, ahi, synthetic=synthetic,
-                                               epoch_start_s=start_s, method=method))
+                                               epoch_start_s=start_s, method=method, donor=donor))
     metrics["seconds"] = round(time.time() - started, 1)
     (output / "subjects" / f"{sid}.json").write_text(json.dumps(metrics, indent=1, default=float), encoding="utf-8")
     person = dict(mean_gen=metrics["mean_gen_ms"], mean_real=metrics["mean_real_ms"],
