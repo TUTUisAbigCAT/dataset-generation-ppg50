@@ -169,6 +169,17 @@ class StretchedNightTests(unittest.TestCase):
             self.assertFalse(np.allclose(z["generated_ppg"][~reused], p["generated_ppg"][rows[~reused]]))
         manifest = json.loads((out / "generation.json").read_text())
         self.assertEqual(manifest["options"]["stage_stretch"], {"N3": [2.0, 2.0]})
+        whole = self.folder / "deep_only_all"                                # no --subjects: the plain folder's
+        args = ["--run", str(self.run_dir), "--output-dir", str(whole), "--device", "cpu", "--allow-cpu",
+                "--batch-size", "8", "--stretch", "1", "1", "--stage-stretch", "N3", "2", "2", "--reuse", str(plain)]
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            result = gs.main(args)
+        self.assertEqual(result["written"], 2)
+        self.assertEqual(sorted(p.stem for p in (whole / "subjects").glob("*.npz")), ["S001", "S002"])
+        self.assertIn("reuse_subset", log.getvalue())
+        with self.assertRaises(SystemExit):                                  # asked for one it lacks
+            with contextlib.redirect_stdout(io.StringIO()):
+                gs.main(args[:4] + [str(self.folder / "deep_lacking")] + args[5:] + ["--subjects", "S003"])
 
     def test_hypnogram_transfer_uses_a_training_donor_and_the_persons_own_data(self):
         import torch

@@ -26,7 +26,8 @@ checkpoint need a new --output-dir. Context (neighbour) models are refused: thei
 the others keep --stretch. E.g. --stretch 1 1 --stage-stretch N3 1.5 2.5 lengthens only the Deep bouts.
 --reuse PLAIN_NIGHTS takes the first copy of every source epoch from a finished generate_ppg_nights.py folder of
 the same checkpoint (its subjects/<SID>.npz, same epochs) and generates only the extra copies, so a night with
-stretched Deep bouts is the plain generated night plus new Deep windows.
+stretched Deep bouts is the plain generated night plus new Deep windows. Without --subjects only the participants
+that folder has are generated (the others are listed as skipped).
 --hypnogram-from FOLDS --fold K (B: other people's sleep) gives each participant (default: the fold's classifier
 training participants) the whole night of a donor: a training participant of the fold, other than itself, with
 at least --donor-min-share of --donor-stage epochs, picked at random per participant. Every window takes the
@@ -233,6 +234,16 @@ def main(argv=None):
         plain = reuse_dir / "generation.json"
         if not plain.is_file():
             raise SystemExit(f"--reuse: no generation.json in {reuse_dir}")
+        present = {f.stem for f in (reuse_dir / "subjects").glob("*.npz")}
+        if cli.subjects:
+            lacking = sorted(set(subjects) - present)
+            if lacking:
+                raise SystemExit(f"--reuse: no generated night in {reuse_dir / 'subjects'} for {lacking}")
+        else:                                          # the participants the plain generation has
+            skipped = sorted(set(subjects) - present)
+            subjects = [s for s in subjects if s in present]
+            if skipped:
+                print(json.dumps(dict(event="reuse_subset", participants=len(subjects), skipped=skipped)), flush=True)
 
     (output / "subjects").mkdir(parents=True, exist_ok=True)
     if manifest is None:
