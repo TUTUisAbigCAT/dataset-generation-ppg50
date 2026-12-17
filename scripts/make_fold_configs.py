@@ -8,6 +8,8 @@ never see them. Written to --output-dir:
 
   fold<k>.json         --base (default configs/ppg50.json: N1/N2 stage condition, 300 epochs) with
                        exclude_subjects = the base's exclusions + fold k's test participants
+                       (configs/ppg50_baseline.json: the same with the personal baseline in place of
+                       AHI/BMI/age/sex; its own --output-dir)
   fold<k>_train.txt    fold k's classifier training participants, one line: the nights this fold's
                        generator generates (generate_ppg_nights.py --subjects $(cat fold<k>_train.txt))
   folds_source.json    which folds.json (path, sha256) and base configuration these came from
@@ -77,10 +79,12 @@ def main(argv=None):
         (output / f"fold{k}_train.txt").write_text(" ".join(train) + "\n", encoding="utf-8")
     (output / "folds_source.json").write_text(json.dumps(dict(
         folds=str(folds_path), folds_sha256=hashlib.sha256(raw).hexdigest(), base=str(args.base.resolve()),
-        stage_condition=base["stage_condition"], epochs=base["training"]["epochs"],
+        stage_condition=base["stage_condition"], participant_condition=base["participant_condition"],
+        baseline_path=base["baseline_path"], epochs=base["training"]["epochs"],
         folds_written=sorted(configs)), indent=1) + "\n", encoding="utf-8")
     print(f"{len(configs)} fold configurations from {folds_path}")
-    print(f"  base {args.base}: stage condition {base['stage_condition']}, {base['training']['epochs']} epochs")
+    print(f"  base {args.base}: stage condition {base['stage_condition']}, participant condition "
+          f"{base['participant_condition']}, {base['training']['epochs']} epochs")
     for k, (config, train, test) in configs.items():
         print(f"  fold {k}: generator never sees the {len(test)} test participants; "
               f"generates the {len(train)} training nights")

@@ -109,6 +109,20 @@ sbatch --dependency=afterany:$J submit_generate_ppg_nights.sh $R best best.pt --
 python scripts/ppg_nights_to_ibi.py --nights /home/yxtao/links/scratch/dataset-generation-ppg50/nights/ppg50n1n2_fold${k}_best --workers $(nproc)
 ```
 
+**个人基线条件（`participant_condition: "baseline"`，`configs/ppg50_baseline.json`）：**
+
+- ibi-sleep-staging 的 `condition_r2.py` 在真实数据上检验过：AHI、BMI、年龄、性别几乎预测不了一个人的心率水平（按参与者交叉验证 R² ≈ 0），而这个人自己整晚的水平能解释约 64%。
+- 打开后，AHI/BMI/AGE/性别这 5 个通道换成 2 个：整晚 30 秒窗口平均 IBI（ms）的中位数、窗口 log SDNN 的中位数，都按训练参与者做 z-score。睡眠分期（N1/N2 分开）和呼吸事件通道不变，其余配置与 `configs/ppg50.json` 相同。没有这个键的配置和旧 checkpoint 仍按 `"demographics"`。
+- 基线由 ibi-sleep-staging 的 `experiments/participant_baseline.py` 从真实 IBI 整夜算出（与 `condition_r2.py` 相同的窗口规则，只用窗口是否已评分，不用分期本身）。文件的 sha256 存进 checkpoint 的 scaler，文件之后再改，生成时会报错。文件里没有的人会被跳过（`run_summary.json` 的 `skipped_subjects`）。
+- AHI 仍然从 participant_info.csv 读，只用于挑验证参与者和写进整夜文件，不进模型。
+
+```bash
+B=/home/yxtao/links/scratch/dataset-generation-ppg50/participant_baseline/baseline.csv   # 先在 ibi-sleep-staging 生成
+CB=/home/yxtao/links/scratch/dataset-generation-ppg50/fold_configs_baseline
+python scripts/make_fold_configs.py --base configs/ppg50_baseline.json --output-dir $CB
+k=0; R=$RUNS/ppg50base_fold$k            # 其余与上面相同：训练（4 段）、生成、转 IBI
+```
+
 ## 30 秒窗口 + 呼吸事件条件（dataset-generation-30s-apnea）
 
 本仓库从 dataset-generation-v2（`3aaea1b`）分出，只做三件事，**原始数据和已有 NPZ 不改**，归一化与缺失值策略沿用推荐配置（`preserve`，0–2 s 线性映射到 [−1, 1]）：

@@ -65,8 +65,27 @@ class FoldConfigTests(unittest.TestCase):
         source = json.loads((out / "folds_source.json").read_text())
         self.assertEqual(source["folds_written"], [0, 1])
         self.assertEqual(len(source["folds_sha256"]), 64)
+        self.assertEqual(source["participant_condition"], "demographics")
         with self.assertRaises(SystemExit):                                  # never overwritten
             self.make(out)
+
+    def test_baseline_base_config_is_carried_to_every_fold(self):
+        import ppg_training as pt
+
+        config = json.loads(self.base.read_text())
+        config.update(participant_condition="baseline", baseline_path=str(self.folder / "baseline.csv"))
+        self.base.write_text(json.dumps(config))
+        out = self.folder / "fold_configs_baseline"
+        self.make(out)
+        for k in (0, 1):
+            loaded = pt.load_config(out / f"fold{k}.json")
+            self.assertEqual(loaded["participant_condition"], "baseline")
+            self.assertEqual(loaded["baseline_path"], str(self.folder / "baseline.csv"))
+        source = json.loads((out / "folds_source.json").read_text())
+        self.assertEqual(source["participant_condition"], "baseline")
+        shipped = pt.load_config(ROOT / "configs" / "ppg50_baseline.json")
+        plain = pt.load_config(ROOT / "configs" / "ppg50.json")
+        self.assertEqual({k for k in plain if plain[k] != shipped[k]}, {"participant_condition", "baseline_path"})
 
     def test_overlapping_fold_is_refused(self):
         bad = [dict(FOLDS[0], train=["S001", "S004"])]

@@ -6,10 +6,16 @@ EMA for evaluation, and the DDPM reverse step with the posterior standard deviat
 
   * data: one window = `window_epochs` consecutive 30-s epochs of the stored 50 Hz PPG (1500 samples
     per epoch); by default only epochs with epoch_ok (teacher's step 4) are used;
-  * channels: PPG, stage one-hot, AHI/BMI/AGE z-scores, gender F/M and, optionally, a 0/1
+  * channels: PPG, stage one-hot, the participant conditions and, optionally, a 0/1
     respiratory-event channel per sample (any of the four DREAMT event columns). The stage one-hot is
     W, Light = N1+N2, REM, Deep with stage_condition "light" (the default, and what a checkpoint without
-    the key used) or W, N1, N2, REM, Deep with "n1n2";
+    the key used) or W, N1, N2, REM, Deep with "n1n2". The participant conditions are AHI/BMI/AGE z-scores
+    and gender F/M with participant_condition "demographics" (the default, and what a checkpoint without
+    the key used), or with "baseline" the participant's own night level: the night median of the 30-s
+    window mean IBI (ms) and of the window log SDNN, read from baseline_path (a CSV with SID,
+    baseline_mean_ibi_ms, baseline_log_sdnn; ibi-sleep-staging's experiments/participant_baseline.py), both
+    z-scored over the training participants. A night's real heart-rate level predicts its windows far better
+    than AHI, BMI, age and sex do (condition_r2.py);
   * normalization: per window, PPG minus its median divided by half its 1-99 % range, clipped to
     +-3 (wrist BVP amplitude is arbitrary; the PPG -> IBI path is scale invariant);
   * checkpoint selection: several validation participants (S092 is never one of them by default),
@@ -43,6 +49,9 @@ STAGE_LAYOUTS = dict(light=(STAGE_NAMES, STAGE_TO_CLASS),
 CONTINUOUS = ("AHI", "BMI", "AGE")
 BASE_CHANNELS = ("PPG",) + tuple("stage_" + s for s in STAGE_NAMES) + CONTINUOUS + ("gender_F", "gender_M")
 APNEA_CHANNEL = "apnea_event"
+BASELINE_COLUMNS = ("baseline_mean_ibi_ms", "baseline_log_sdnn")
+PARTICIPANT_CHANNELS = dict(demographics=CONTINUOUS + ("gender_F", "gender_M"),
+                            baseline=("baseline_mean_ibi", "baseline_log_sdnn"))
 
 DEFAULTS = dict(
     data_dir="/home/yxtao/links/scratch/WatchSleepProcessedDataset/DREAMT22_PPG50",
@@ -52,6 +61,8 @@ DEFAULTS = dict(
     epoch_filter="epoch_ok",
     window_epochs=1,
     stage_condition="light",
+    participant_condition="demographics",
+    baseline_path=None,
     apnea_condition=True,
     normalization=dict(low_percentile=1.0, high_percentile=99.0, clip=3.0),
     validation=dict(subjects=None, n_subjects=8, never=["S092"], windows_per_subject=32, batch_size=64,
@@ -93,6 +104,10 @@ def load_config(path=None, overrides=None):
         raise ValueError("epoch_filter must be 'epoch_ok' or 'all'")
     if config["stage_condition"] not in STAGE_LAYOUTS:
         raise ValueError(f"stage_condition must be one of {sorted(STAGE_LAYOUTS)}")
+    if config["participant_condition"] not in PARTICIPANT_CHANNELS:
+        raise ValueError(f"participant_condition must be one of {sorted(PARTICIPANT_CHANNELS)}")
+    if config["participant_condition"] == "baseline" and not config["baseline_path"]:
+        raise ValueError('participant_condition "baseline" needs baseline_path')
     if not isinstance(config["window_epochs"], int) or config["window_epochs"] < 1:
         raise ValueError("window_epochs must be a positive integer")
     t = config["training"]
@@ -109,10 +124,26 @@ def stage_layout(config):
     return STAGE_LAYOUTS[config.get("stage_condition", "light")]
 
 
+def participant_condition(config):
+    """"demographics" or "baseline"; a config without the key is "demographics"."""
+    return config.get("participant_condition", "demographics")
+
+
+def participant_channels(config):
+    """Names of the per-participant channels (constant over a night), between the stage and event channels."""
+    return PARTICIPANT_CHANNELS[participant_condition(config)]
+
+
 def channel_names(config):
     names, _ = stage_layout(config)
-    return (("PPG",) + tuple("stage_" + s for s in names) + CONTINUOUS + ("gender_F", "gender_M")
+    return (("PPG",) + tuple("stage_" + s for s in names) + participant_channels(config)
             + ((APNEA_CHANNEL,) if config["apnea_condition"] else ()))
+
+
+def participant_slice(config):
+    """Channel positions of the participant conditions in a window array."""
+    first = 1 + len(stage_layout(config)[0])
+    return slice(first, first + len(participant_channels(config)))
 
 
 def window_samples(config):
@@ -128,6 +159,27 @@ def normalize_window(ppg, options):
     if not np.isfinite(scale) or scale <= 1e-12:
         return np.zeros_like(ppg, dtype=np.float32)
     return np.clip((ppg - np.median(ppg)) / scale, -options["clip"], options["clip"]).astype(np.float32)
+
+
+def read_baselines(path):
+    """({SID: array of BASELINE_COLUMNS}, sha256 of the file); rows with a missing or non-finite value are left out."""
+    import hashlib
+
+    path = Path(path).expanduser()
+    raw = path.read_bytes()
+    rows = list(csv.DictReader(raw.decode("utf-8-sig").splitlines()))
+    missing = {"SID", *BASELINE_COLUMNS} - set(rows[0] if rows else ())
+    if missing:
+        raise ValueError(f"{path} lacks {sorted(missing)}")
+    out = {}
+    for row in rows:
+        try:
+            values = np.array([float(row[c]) for c in BASELINE_COLUMNS])
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(values).all():
+            out[row["SID"].strip()] = values
+    return out, hashlib.sha256(raw).hexdigest()
 
 
 def read_participants(path):
@@ -152,6 +204,10 @@ class PpgCohort:
         participants = read_participants(config["metadata_path"])
         files = sorted(p for p in self.data_dir.glob("S*.npz") if not p.name.startswith("."))
         excluded = set(config["exclude_subjects"])
+        self.participant_condition = participant_condition(config)
+        baselines, self.baseline_sha256 = ({}, None)
+        if self.participant_condition == "baseline":
+            baselines, self.baseline_sha256 = read_baselines(config["baseline_path"])
         self.subjects, self.records, self.skipped = [], {}, {}
         for path in files:
             sid = path.stem
@@ -176,7 +232,12 @@ class PpgCohort:
             if gender not in ("F", "M") or not np.isfinite(continuous).all():
                 self.skipped[sid] = "incomplete participant conditions"
                 continue
+            if self.participant_condition == "baseline" and sid not in baselines:
+                self.skipped[sid] = "no personal baseline in baseline_path"
+                continue
             record.update(continuous=continuous, gender=gender, sid=sid)
+            if self.participant_condition == "baseline":
+                record["baseline"] = baselines[sid]
             self.records[sid] = record
             self.subjects.append(sid)
         if not self.subjects:
@@ -200,12 +261,28 @@ class PpgCohort:
                     out.append((sid, first))
         return out
 
+    def _scaled_values(self, sid):
+        """The participant's continuous conditions (AHI/BMI/AGE, or the baseline) before z-scoring."""
+        return self.records[sid]["baseline" if self.participant_condition == "baseline" else "continuous"]
+
     def fit_scaler(self, sids):
-        values = np.stack([self.records[s]["continuous"] for s in sids])
+        values = np.stack([self._scaled_values(s) for s in sids])
         mean, std = values.mean(axis=0), values.std(axis=0)
         std = np.where(std > 0, std, 1.0)
-        self.scaler = dict(subjects=list(sids), continuous=list(CONTINUOUS), mean=mean.tolist(), std=std.tolist())
+        names = BASELINE_COLUMNS if self.participant_condition == "baseline" else CONTINUOUS
+        self.scaler = dict(subjects=list(sids), continuous=list(names), mean=mean.tolist(), std=std.tolist())
+        if self.participant_condition == "baseline":
+            self.scaler["baseline_sha256"] = self.baseline_sha256
         return self.scaler
+
+    def _check_scaler(self):
+        """A scaler from a checkpoint must belong to the same participant conditions (and baseline file)."""
+        names = BASELINE_COLUMNS if self.participant_condition == "baseline" else CONTINUOUS
+        if list(self.scaler.get("continuous", CONTINUOUS)) != list(names):
+            raise ValueError(f"scaler is for {self.scaler.get('continuous')}, the configuration needs {list(names)}")
+        if self.participant_condition == "baseline" and self.scaler.get("baseline_sha256") != self.baseline_sha256:
+            raise ValueError(f"{self.config['baseline_path']} changed since the generator was trained "
+                             "(sha256 differs from the checkpoint's scaler)")
 
     def window_array(self, sid, first):
         r = self.records[sid]
@@ -218,11 +295,17 @@ class PpgCohort:
         k = len(names)
         stage = to_channel[np.repeat(r["stages"][first:first + count], EPOCH_SAMPLES)]
         array[:, 1:1 + k] = np.eye(k, dtype=np.float32)[stage]
-        array[:, 1 + k:4 + k] = (r["continuous"] - np.asarray(self.scaler["mean"])) / np.asarray(self.scaler["std"])
-        array[:, 4 + k] = float(r["gender"] == "F")
-        array[:, 5 + k] = float(r["gender"] == "M")
+        if self.scaler is not getattr(self, "_checked_scaler", None):
+            self._check_scaler()
+            self._checked_scaler = self.scaler
+        scaled = (self._scaled_values(sid) - np.asarray(self.scaler["mean"])) / np.asarray(self.scaler["std"])
+        person = participant_slice(self.config)
+        array[:, person.start:person.start + scaled.size] = scaled
+        if self.participant_condition == "demographics":
+            array[:, 4 + k] = float(r["gender"] == "F")
+            array[:, 5 + k] = float(r["gender"] == "M")
         if self.config["apnea_condition"]:
-            array[:, 6 + k] = r["apnea"][first:first + count].reshape(-1)
+            array[:, person.stop] = r["apnea"][first:first + count].reshape(-1)
         return array
 
 
@@ -440,6 +523,8 @@ def _without_epochs(config):
     config = copy.deepcopy(config)
     config["training"].pop("epochs", None)
     config.setdefault("stage_condition", "light")        # a run saved before the key existed used "light"
+    config.setdefault("participant_condition", "demographics")   # ... and the demographics
+    config.setdefault("baseline_path", None)
     return config
 
 

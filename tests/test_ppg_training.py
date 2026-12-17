@@ -147,6 +147,64 @@ class ConfigAndDataTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tiny_config(self.data, self.metadata, self.folder / "runs", stage_condition="n1")
 
+    def write_baselines(self, name, rows):
+        path = self.folder / name
+        lines = ["SID,baseline_mean_ibi_ms,baseline_log_sdnn,epochs"] + [f"{sid},{m},{v},100" for sid, m, v in rows]
+        path.write_text("\n".join(lines) + "\n")
+        return path
+
+    def test_baseline_participant_condition(self):
+        import ppg_training as pt
+
+        rows = [("S001", 800.0, 3.0), ("S002", 900.0, 3.5), ("S003", 1000.0, 4.0), ("S004", 1100.0, 3.2),
+                ("S092", 950.0, "nan")]                                       # S005 missing, S092 not finite
+        path = self.write_baselines("baseline.csv", rows)
+        with self.assertRaises(ValueError):                                     # baseline needs its file
+            tiny_config(self.data, self.metadata, self.folder / "runs", participant_condition="baseline")
+        with self.assertRaises(ValueError):
+            tiny_config(self.data, self.metadata, self.folder / "runs", participant_condition="age")
+        config = tiny_config(self.data, self.metadata, self.folder / "runs", stage_condition="n1n2",
+                             participant_condition="baseline", baseline_path=str(path))
+        names = pt.channel_names(config)
+        self.assertEqual(names, ("PPG", "stage_W", "stage_N1", "stage_N2", "stage_REM", "stage_Deep",
+                                 "baseline_mean_ibi", "baseline_log_sdnn", "apnea_event"))
+        self.assertEqual(pt.participant_slice(config), slice(6, 8))
+        cohort = pt.PpgCohort(config)
+        self.assertEqual(sorted(cohort.subjects), ["S001", "S002", "S003", "S004"])
+        self.assertEqual(cohort.skipped["S005"], "no personal baseline in baseline_path")
+        self.assertEqual(cohort.skipped["S092"], "no personal baseline in baseline_path")
+        scaler = cohort.fit_scaler(cohort.subjects)
+        self.assertEqual(scaler["continuous"], ["baseline_mean_ibi_ms", "baseline_log_sdnn"])
+        self.assertAlmostEqual(scaler["mean"][0], 950.0)
+        self.assertEqual(len(scaler["baseline_sha256"]), 64)
+        array = cohort.window_array("S001", 3)
+        self.assertEqual(array.shape, (1500, 9))
+        np.testing.assert_array_equal(array[0, 1:6], [0, 0, 1, 0, 0])           # N2
+        expected = (np.array([800.0, 3.0]) - np.array(scaler["mean"])) / np.array(scaler["std"])
+        np.testing.assert_allclose(array[:, 6:8], np.broadcast_to(expected, (1500, 2)), rtol=1e-6)
+        self.assertEqual(array[:, 8].sum(), 700)                                # the event channel stays last
+        self.assertTrue((array[:, 6:8] == array[0, 6:8]).all())                # constant over the window
+        # the demographics generator sees the same PPG, stages and events
+        plain = pt.PpgCohort(tiny_config(self.data, self.metadata, self.folder / "runs", stage_condition="n1n2"))
+        plain.fit_scaler(plain.subjects)
+        other = plain.window_array("S001", 3)
+        np.testing.assert_array_equal(other[:, :6], array[:, :6])
+        np.testing.assert_array_equal(other[:, -1], array[:, -1])
+        # a checkpoint's scaler must match the baseline file and the participant condition
+        changed = pt.PpgCohort(pt.load_config(None, dict(config, baseline_path=str(self.write_baselines(
+            "baseline_changed.csv", rows[:3] + [("S004", 1200.0, 3.2)])))))
+        changed.scaler = scaler
+        with self.assertRaisesRegex(ValueError, "changed since"):
+            changed.window_array("S001", 3)
+        plain.scaler = scaler
+        with self.assertRaisesRegex(ValueError, "scaler is for"):
+            plain.window_array("S001", 3)
+        # configurations saved before the key existed are the demographics ones
+        legacy = {k: v for k, v in plain.config.items() if k not in ("participant_condition", "baseline_path")}
+        self.assertEqual(pt.channel_names(legacy), pt.channel_names(plain.config))
+        self.assertEqual(pt._without_epochs(legacy), pt._without_epochs(plain.config))
+        self.assertEqual(pt.participant_slice(legacy), slice(6, 11))
+
     def test_validation_subjects_skip_s092_and_irregular_rhythm(self):
         import ppg_training as pt
 
@@ -280,6 +338,36 @@ class TrainingTests(unittest.TestCase):
         summary = json.loads((out / "run_summary.json").read_text())
         self.assertNotIn("S092", summary["validation_subjects"])
         self.assertEqual(summary["training_subjects"], 6)                       # validation is not held out
+
+    def test_baseline_run_trains_and_generates(self):
+        import torch
+        from scripts import generate_ppg_nights, train_ppg
+
+        baseline = self.folder / "baseline.csv"
+        baseline.write_text("SID,baseline_mean_ibi_ms,baseline_log_sdnn\n" + "".join(
+            f"{sid},{800 + 40 * k},{3 + 0.1 * k}\n" for k, sid in enumerate(SUBJECTS)))
+        config = tiny_config(self.data, self.metadata, self.folder / "runs", stage_condition="n1n2",
+                             participant_condition="baseline", baseline_path=str(baseline),
+                             exclude_subjects=["S005"])
+        path = self.folder / "tiny_baseline.json"
+        path.write_text(json.dumps(config))
+        run, out = self.folder / "run_baseline", self.folder / "nights_baseline"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            done = train_ppg.main(["--config", str(path), "--output-dir", str(run), "--device", "cpu", "--allow-cpu"])
+            longer = train_ppg.main(["--resume", str(run), "--epochs", "2", "--device", "cpu", "--allow-cpu"])
+            args = ["--run", str(run), "--output-dir", str(out), "--device", "cpu", "--allow-cpu", "--batch-size", "8"]
+            night = generate_ppg_nights.main(args + ["--subjects", "S001", "--ibi"])
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(longer["epoch"], 2)
+        self.assertEqual(night["status"], "completed")
+        weights = torch.load(run / "best.pt", map_location="cpu", weights_only=False)
+        self.assertEqual(weights["channels"][6:8], ["baseline_mean_ibi", "baseline_log_sdnn"])
+        self.assertEqual(weights["scaler"]["continuous"], ["baseline_mean_ibi_ms", "baseline_log_sdnn"])
+        self.assertEqual(len(weights["scaler"]["subjects"]), 5)                 # without the excluded participant
+        summary = json.loads((run / "run_summary.json").read_text())
+        self.assertEqual(summary["skipped_subjects"]["S005"], "excluded by configuration")
+        with np.load(out / "night_npz" / "S001.npz") as z:
+            self.assertEqual(float(z["ahi"]), SUBJECTS["S001"])                 # night files still carry the AHI
 
 
 if __name__ == "__main__":
